@@ -20,8 +20,10 @@ from tests.test_llm_routes import (  # noqa: F401 - fixtures used by name
     _dataset,
     _list_models,
     _save_key,
+    _scored_dataset,
     _start_job,
     _suggest,
+    _walk_queue,
     gated,
     listing,
     llm_app,
@@ -631,6 +633,20 @@ def _run_job(client, app, gated, fake_redis, tasks=3):
     job_id = _start_job(client, dataset_id, gated)
     process_llm_annotation_task(json.loads(fake_redis.rpop("llm_queue")), fake_redis)
     return client.get(f"/api/llm/jobs/{job_id}", headers=gated).get_json(), job_id
+
+
+def test_a_job_stopped_by_the_daily_limit_labelled_the_first_items_the_queue_serves(
+    client, app, gated, fake_redis, limited
+):
+    # BAIGLE #242: two items get the AI's label, then the free daily allowance runs out.
+    limited.answers = [(200, {}, None), (200, {}, None), PER_DAY]
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    job_id = _start_job(client, dataset_id, gated)
+    process_llm_annotation_task(json.loads(fake_redis.rpop("llm_queue")), fake_redis)
+    assert client.get(f"/api/llm/jobs/{job_id}", headers=gated).get_json()["status"] == "provider_limited"
+    suggested = {str(row.task_id) for row in LLMSuggestion.query.all()}
+    assert suggested == set(_walk_queue(client, gated)[:2])
 
 
 def test_the_worker_waits_out_a_per_minute_limit_and_carries_on(

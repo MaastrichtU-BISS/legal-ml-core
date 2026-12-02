@@ -9,6 +9,7 @@ import logging
 import time
 import uuid
 
+from ..annotation_queue import queue_order
 from ..db import db
 from ..models import AnnotationTask, Dataset, LLMPrompt, LLMSuggestion
 from ..queue_contract import (
@@ -287,15 +288,13 @@ def process_llm_annotation_task(task_info, redis_client):
         _set_status(redis_client, job_id, status="failed", error="Dataset not found.")
         return
 
-    tasks = (
+    tasks = queue_order(
         AnnotationTask.query.filter(
             AnnotationTask.dataset_id == dataset.id,
             AnnotationTask.id.in_(task_info["task_ids"]),
             AnnotationTask.status == "pending",
         )
-        .order_by(AnnotationTask.item_index)
-        .all()
-    )
+    ).all()
     _set_status(redis_client, job_id, status="running", total=len(tasks), done=0)
 
     def progress(result):

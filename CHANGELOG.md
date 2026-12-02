@@ -15,6 +15,14 @@ While the version is 0.x, minor releases may contain breaking changes.
   (BAIGLE #241). The host's tables load ids as `uuid.UUID`, which the queue's
   JSON message could not hold; the `llm_queue` message now carries
   `dataset_id` and `task_ids` as strings, as the training message already did.
+- An LLM job labels its sample in the order the annotation queue serves it
+  (BAIGLE #242): scored items first, best first, then unscored ones in row
+  order, as `GET /api/annotation/projects/<id>/queue/next` does. It used row
+  order, so a job stopped part way (`provider_limited`, `budget_exhausted`) on
+  a scored queue had labelled items other than the ones shown next. Start's
+  `llm_queue` message lists `task_ids` in that order; `POST .../suggestions`
+  and the estimate select the same items as before. The order is one helper,
+  `queue_order(query)`, in `annotation_queue`.
 
 ## [0.24.0] - 2026-11-27
 
