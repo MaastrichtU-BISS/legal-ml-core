@@ -42,8 +42,7 @@ While the version is 0.x, minor releases may contain breaking changes.
   logged.
 - An LLM job sends text only where its consent was given (BAIGLE #233). Start
   and the active-learning LLM seed record the acknowledged `destination` and
-  the lower-cased `host` of the key's base URL (with `:port` when the URL
-  names one) in the `llm_queue` message. If the key changed while the
+  the endpoint (`host`) of the key's base URL in the `llm_queue` message. If the key changed while the
   job waited and now points somewhere else, or the project has no
   acknowledgement for where it points, the worker sends nothing: the job ends
   `failed` with `code` `destination_changed`, the new `destination`, and a
@@ -60,13 +59,20 @@ While the version is 0.x, minor releases may contain breaking changes.
   `destination` (in `/status`, the acknowledgement, Start, the estimates and
   `destination_changed`) is now `"<LLM_SHARED_DESTINATION> (<host>)"`, e.g.
   `OpenRouter (openrouter.ai)`, or just the host when the label is empty or
-  already is the host; the host is lower-cased and keeps a port the URL names.
-  Pointing `LLM_SHARED_BASE_URL` at another host or port under the same label
+  already is the host. The endpoint (`llm.access.url_host`) is the lower-cased
+  host, an IPv6 address in brackets, with `:port` only for a port other than
+  the scheme's default and an `http://` prefix when the scheme isn't https.
+  `LLM_SHARED_DESTINATION` is optional, and a base URL naming no usable host
+  turns the shared key off. Pointing `LLM_SHARED_BASE_URL` at another host or port under the same label
   therefore asks each Project again before any text is sent there, and a job
-  queued before the move is refused. **Upgrade note:** existing shared-key
-  acknowledgements were stored under the bare label, so after this release
-  each Project is asked once more to confirm the shared AI provider. No schema
-  change.
+  queued before the move is refused. An own key's `destination` is the same
+  endpoint, so moving it to another port or scheme asks again too.
+  **Upgrade note:** existing shared-key acknowledgements were stored under the
+  bare label, so after this release each Project is asked once more to confirm
+  the shared AI provider, and shared-key jobs already queued at deploy carry
+  the old label and are refused once: start them again. Own keys on a
+  non-default port are asked once more; own keys on the default port keep
+  their acknowledgement. No schema change.
 
 ## [0.24.0] - 2026-11-27
 

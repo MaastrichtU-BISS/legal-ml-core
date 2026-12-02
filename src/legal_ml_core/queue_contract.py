@@ -320,8 +320,10 @@ class LLMAnnotationTaskPayload(TypedDict):
     # The destination Start checked the acknowledgement for; a message without
     # it, queued before it was recorded, is refused (BAIGLE #233).
     destination: NotRequired[str]
-    # The lower-cased host it sent to then: the shared key's destination is a
-    # label, so a moved shared endpoint keeps it. Refused without it, too.
+    # The endpoint it sent to then (``llm.access.url_host``: lower-cased host,
+    # IPv6 in brackets, ``:port`` only when not the scheme's default, and
+    # ``http://`` when not https). A moved endpoint changes both this and the
+    # destination, which names it. Refused without it, too.
     host: NotRequired[str]
 
 

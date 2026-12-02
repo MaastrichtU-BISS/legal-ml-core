@@ -35,8 +35,8 @@ class Credential:
 
     @property
     def host(self):
-        """The lower-cased host the key sends to, with ``:port`` when the URL
-        names one, or ``""`` when it names no host."""
+        """The endpoint the key sends to (``url_host``), or ``""`` when it
+        names no host."""
         return url_host(self.base_url)
 
     def client(self):
@@ -84,6 +84,8 @@ def validate_byok_url(base_url):
     host = parsed.hostname
     if parsed.scheme != "https" or not host or parsed.username or parsed.password:
         raise CredentialError("The base URL must be a plain https URL.")
+    if not usable_host(base_url):
+        raise CredentialError("The base URL's host and port are too long.")
 
     allowed = setting("LLM_BYOK_ALLOWED_HOSTS")
     if allowed:
@@ -110,22 +112,43 @@ def shared_key_allowed(claims):
         return False
 
 
+_DEFAULT_PORTS = {"https": 443, "http": 80}
+
+
 def url_host(base_url):
-    """``base_url``'s lower-cased host plus ``:port`` when it names one, or
-    ``""`` when it names no host or a port that isn't a number."""
-    parsed = urlparse(base_url or "")
-    host = (parsed.hostname or "").lower()
-    if not host:
-        return ""
+    """The endpoint a URL sends to, as consent is kept for it (BAIGLE #233).
+
+    The lower-cased host, an IPv6 address in brackets, with ``:port`` only when
+    the URL names a port that isn't its scheme's default, and an ``http://``
+    prefix when the scheme isn't https. So ``https://api.openai.com/v1`` is
+    ``api.openai.com``, as own-key acknowledgements have always been saved.
+    ``""`` when the URL names no host, can't be parsed, or has a bad port.
+    """
     try:
+        parsed = urlparse(base_url or "")
+        host = (parsed.hostname or "").lower()
         port = parsed.port
     except ValueError:
         return ""
-    return host if port is None else f"{host}:{port}"
+    if not host:
+        return ""
+    if ":" in host:
+        host = f"[{host}]"
+    scheme = parsed.scheme.lower()
+    if port is not None and port != _DEFAULT_PORTS.get(scheme):
+        host = f"{host}:{port}"
+    return host if scheme == "https" else f"http://{host}"
 
 
 # LLMAcknowledgement.destination's length.
 _DESTINATION_MAX = 255
+
+
+def usable_host(base_url):
+    """``url_host``, or ``""`` when it names no host or wouldn't fit the
+    destination it is consented to as."""
+    host = url_host(base_url)
+    return host if len(host) <= _DESTINATION_MAX else ""
 
 
 def shared_destination(label, base_url):
@@ -164,7 +187,7 @@ def _byok_credential(owner_id):
         base_url=row.base_url,
         api_key=decrypt_key(row.encrypted_key),
         model=row.model,
-        destination=urlparse(row.base_url).hostname,
+        destination=url_host(row.base_url),
     )
 
 

@@ -3039,7 +3039,14 @@ def test_a_shared_endpoint_moved_to_another_port_while_queued_sends_nothing(
     [
         ("https://LLM.Test/v1", "llm.test"),
         ("https://llm.test:8443/v1", "llm.test:8443"),
-        ("https://Api.Example.org:443/v1", "api.example.org:443"),
+        ("https://Api.Example.org:443/v1", "api.example.org"),
+        ("http://llm.test:80/v1", "http://llm.test"),
+        ("http://llm.test:443/v1", "http://llm.test:443"),
+        ("https://llm.test:80/v1", "llm.test:80"),
+        ("https://[2001:DB8::1]:443/v1", "[2001:db8::1]"),
+        ("https://[2001:db8::1:443]/v1", "[2001:db8::1:443]"),
+        ("https://llm.test:x/v1", ""),
+        ("https://[::1/v1", ""),
         ("not a url", ""),
     ],
 )
@@ -3048,6 +3055,116 @@ def test_a_credential_host_includes_its_port(base_url, host):
         mode="byok", base_url=base_url, api_key="k", model="m", destination="d"
     )
     assert credential.host == host
+
+
+def test_ipv6_hosts_that_differ_only_by_brackets_are_different_endpoints():
+    # Without brackets both would read "2001:db8::1:443" (BAIGLE #233).
+    assert access.url_host("https://[2001:db8::1]:8443/v1") != access.url_host(
+        "https://[2001:db8::1:8443]/v1"
+    )
+
+
+def test_a_shared_endpoint_moved_from_https_to_http_needs_consent_again(client, app, gated):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    _move_shared(app, "http://llm.test/v1")
+    body = client.get(f"/api/llm/status?dataset_id={dataset_id}", headers=gated).get_json()
+    assert (body["destination"], body["acknowledged"]) == ("llm.test (http://llm.test)", False)
+
+
+def test_a_shared_endpoint_on_its_default_port_keeps_consent(client, app, gated):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    _move_shared(app, "https://llm.test:443/v1")
+    url = f"/api/llm/status?dataset_id={dataset_id}"
+    assert client.get(url, headers=gated).get_json()["acknowledged"] is True
+
+
+@pytest.mark.parametrize("base_url", ["https:///v1", "https://llm.test:x/v1", "https://[::1/v1"])
+def test_a_shared_endpoint_naming_no_usable_host_is_not_configured(client, app, gated, base_url):
+    _move_shared(app, base_url)
+    body = client.get("/api/llm/status", headers=gated).get_json()
+    assert (body["mode"], body["shared_key_configured"]) == ("none", False)
+
+
+def test_a_shared_endpoint_whose_host_is_too_long_is_not_configured(client, app, gated):
+    _move_shared(app, f"https://{'a' * 60}.{'b' * 60}.{'c' * 60}.{'d' * 60}.{'e' * 60}.test/v1")
+    assert client.get("/api/llm/status", headers=gated).get_json()["shared_key_configured"] is False
+
+
+def test_an_empty_shared_label_still_offers_the_shared_key(client, app, gated):
+    _move_shared(app, "https://llm.test/v1", "")
+    body = client.get("/api/llm/status", headers=gated).get_json()
+    assert (body["mode"], body["destination"]) == ("shared", "llm.test")
+
+
+def test_an_empty_shared_label_from_the_environment_still_offers_the_shared_key(
+    app, monkeypatch
+):
+    del app.config["LLM_SHARED_ENDPOINT"]
+    for name, value in {
+        "LLM_SHARED_BASE_URL": "https://llm.test/v1",
+        "LLM_SHARED_API_KEY": "shared-key",
+        "LLM_SHARED_MODEL": "shared-model",
+        "LLM_SHARED_DESTINATION": "",
+    }.items():
+        monkeypatch.setenv(name, value)
+    with app.app_context():
+        assert access._shared_credential().destination == "llm.test"
+
+
+def test_an_own_key_moved_to_another_port_needs_consent_again(client, app, outsider, fake_redis):
+    dataset_id, _ = _dataset(app)
+    _save_key(client, outsider)
+    _ack(client, dataset_id, outsider, "api.example.org")
+    _save_key(client, outsider, "https://api.example.org:8443/v1")
+
+    body = client.get(f"/api/llm/status?dataset_id={dataset_id}", headers=outsider).get_json()
+    assert (body["destination"], body["acknowledged"]) == ("api.example.org:8443", False)
+    resp = client.post(
+        f"/api/llm/datasets/{dataset_id}/annotate", json={"confirm_estimate": True}, headers=outsider
+    )
+    assert resp.status_code == 409
+    assert resp.get_json()["code"] == "acknowledgement_required"
+    assert fake_redis.llen("llm_queue") == 0
+
+
+def test_an_own_key_on_its_default_port_keeps_an_existing_acknowledgement(client, app, outsider):
+    # Acknowledgements saved as the bare hostname keep matching (BAIGLE #233).
+    dataset_id, _ = _dataset(app)
+    _save_key(client, outsider)
+    _ack(client, dataset_id, outsider, "api.example.org")
+    _save_key(client, outsider, "https://API.example.org:443/v2")
+    body = client.get(f"/api/llm/status?dataset_id={dataset_id}", headers=outsider).get_json()
+    assert (body["destination"], body["acknowledged"]) == ("api.example.org", True)
+
+
+def test_an_own_key_moved_to_another_port_while_queued_sends_nothing(
+    client, app, outsider, fake_redis, provider
+):
+    _, task_ids, job_id = _byok_job(client, app, outsider)
+    _save_key(client, outsider, "https://api.example.org:8443/v1")
+
+    _run(fake_redis)
+
+    body = client.get(f"/api/llm/jobs/{job_id}", headers=outsider).get_json()
+    assert (body["status"], body["code"], body["destination"]) == (
+        "failed",
+        "destination_changed",
+        "api.example.org:8443",
+    )
+    assert body["error"] == llm_suggest.DESTINATION_CHANGED.format(
+        destination="api.example.org:8443"
+    )
+    assert provider.calls == []
+    _kept(task_ids)
+
+
+def test_an_own_key_whose_endpoint_is_too_long_is_refused(client, outsider):
+    long_host = f"{'a' * 60}.{'b' * 60}.{'c' * 60}.{'d' * 60}.example.org"
+    resp = _save_key(client, outsider, f"https://{long_host}:8443/v1")
+    assert resp.status_code == 400
+    assert resp.get_json()["code"] == "base_url_refused"
 
 
 def test_a_credential_without_a_host_is_not_confirmed(app, monkeypatch):

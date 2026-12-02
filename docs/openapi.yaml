@@ -2090,8 +2090,11 @@ paths:
         in all, the job stops at once with `provider_limited`, keeping its work
         and its counts. A key with no quota left ends the job `failed`, its
         work kept. A job whose key now points somewhere other than the
-        destination or host acknowledged at Start (a shared endpoint moved to
-        another host keeps its destination name), or somewhere this project
+        destination or endpoint acknowledged at Start (the endpoint is the
+        lower-cased host, an IPv6 address in brackets, with `:port` only for
+        a non-default port and `http://` when the scheme isn't https; a
+        shared endpoint moved to another one under the same label gets a new
+        destination), or somewhere this project
         hasn't acknowledged, sends nothing and ends `failed` with `code`
         `destination_changed` and the new `destination`; labels made before
         stay. The `error` says the AI provider changed only when it did. The

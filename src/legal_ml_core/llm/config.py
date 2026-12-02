@@ -8,8 +8,10 @@ process builds a minimal app and only has the environment.
                            LLM_SHARED_BASE_URL, LLM_SHARED_API_KEY,
                            LLM_SHARED_MODEL, LLM_SHARED_DESTINATION and
                            LLM_SHARED_EXTRA_BODY (JSON). ``destination`` is
-                           a label; users consent to "<label> (<host>)"
-                           (``access.shared_destination``).
+                           an optional label; users consent to
+                           "<label> (<endpoint>)", or the endpoint alone
+                           (``access.shared_destination``, ``access.url_host``).
+                           A base URL naming no usable host turns it off.
                            api_key is required: for a server without auth, use
                            any non-empty value.
     LLM_ENCRYPTION_KEY     Fernet key protecting stored BYOK keys.
@@ -64,6 +66,16 @@ def shared_endpoint():
             "extra_body": json.loads(os.environ.get("LLM_SHARED_EXTRA_BODY") or "{}"),
         }
     # A deployment can ship defaults for the rest; only the key turns it on.
-    if not all(endpoint.get(k) for k in ("base_url", "api_key", "model", "destination")):
+    # The label is optional: without one, users consent to the host alone.
+    if not all(endpoint.get(k) for k in ("base_url", "api_key", "model")):
+        return None
+    from .access import usable_host
+
+    if not usable_host(endpoint["base_url"]):
+        # Consent is kept per host, so an endpoint without a usable one is off.
+        if has_app_context():
+            current_app.logger.error(
+                "LLM shared endpoint disabled: its base URL names no usable host"
+            )
         return None
     return endpoint
