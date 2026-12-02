@@ -8,6 +8,14 @@ While the version is 0.x, minor releases may contain breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `POST /api/llm/datasets/<id>/annotate` (Start) and starting the
+  active-learning loop with an LLM seed no longer fail with a 500 on Postgres
+  (BAIGLE #241). The host's tables load ids as `uuid.UUID`, which the queue's
+  JSON message could not hold; the `llm_queue` message now carries
+  `dataset_id` and `task_ids` as strings, as the training message already did.
+
 ## [0.24.0] - 2026-11-27
 
 ### Added

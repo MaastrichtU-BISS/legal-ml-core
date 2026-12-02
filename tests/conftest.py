@@ -1,5 +1,6 @@
 import json
 import os
+import uuid
 
 import fakeredis
 import pytest
@@ -88,6 +89,39 @@ def _fresh_allowance_cache():
     clear_allowance_cache()
     yield
     clear_allowance_cache()
+
+
+@pytest.fixture
+def ids_load_as_uuids(monkeypatch):
+    """Ids are uuid.UUID once Start or the seed sizes its job, as on Postgres (BAIGLE #241).
+
+    The host's tables have native uuid columns, which psycopg2 loads as
+    uuid.UUID; SQLite gives strings. The swap comes after the job's queries, so
+    SQLite never has to bind a UUID. Only the calls that queue a job
+    (``provider_allowance=False``) swap, so an Estimate before Start leaves the
+    rows alone. Returns the swapped rows: a test asserts it is not empty, so a
+    refactor that stops calling ``_estimate`` through the module can't pass
+    without ever meeting a UUID.
+    """
+    from sqlalchemy.orm.attributes import set_committed_value
+
+    from legal_ml_core.routes import llm as llm_routes
+
+    estimate = llm_routes._estimate
+    swapped = []
+
+    def as_on_postgres(dataset, *args, **kwargs):
+        tasks, body = estimate(dataset, *args, **kwargs)
+        if kwargs.get("provider_allowance", True) is False:
+            dataset.al_config  # the seed reads it later; load it by the string id
+            for row in (dataset, *tasks):
+                if not isinstance(row.id, uuid.UUID):
+                    set_committed_value(row, "id", uuid.UUID(row.id))
+                    swapped.append(row)
+        return tasks, body
+
+    monkeypatch.setattr(llm_routes, "_estimate", as_on_postgres)
+    return swapped
 
 
 @pytest.fixture
