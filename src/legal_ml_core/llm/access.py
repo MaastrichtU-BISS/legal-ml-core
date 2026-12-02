@@ -120,7 +120,7 @@ def url_host(base_url):
 
     The lower-cased host, an IPv6 address in brackets, with ``:port`` only when
     the URL names a port that isn't its scheme's default, and an ``http://``
-    prefix when the scheme isn't https. So ``https://api.openai.com/v1`` is
+    prefix (the scheme's own) when the scheme isn't https. So ``https://api.openai.com/v1`` is
     ``api.openai.com``, as own-key acknowledgements have always been saved.
     ``""`` when the URL names no host, can't be parsed, or has a bad port.
     """
@@ -137,7 +137,7 @@ def url_host(base_url):
     scheme = parsed.scheme.lower()
     if port is not None and port != _DEFAULT_PORTS.get(scheme):
         host = f"{host}:{port}"
-    return host if scheme == "https" else f"http://{host}"
+    return host if scheme == "https" else f"{scheme or 'http'}://{host}"
 
 
 # LLMAcknowledgement.destination's length.
