@@ -69,7 +69,8 @@ While the version is 0.x, minor releases may contain breaking changes.
   endpoint, so moving it to another port or scheme asks again too.
   **Upgrade note:** existing shared-key acknowledgements were stored under the
   bare label, so after this release each Project is asked once more to confirm
-  the shared AI provider, and shared-key jobs already queued at deploy carry
+  the shared AI provider (unless the old label already was exactly the new
+  destination, e.g. a label equal to the host), and shared-key jobs already queued at deploy carry
   the old label and are refused once: start them again. Own keys on a
   non-default port are asked once more; own keys on the default port keep
   their acknowledgement. No schema change.
