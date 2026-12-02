@@ -7,7 +7,9 @@ process builds a minimal app and only has the environment.
                            optional extra_body. Environment equivalents:
                            LLM_SHARED_BASE_URL, LLM_SHARED_API_KEY,
                            LLM_SHARED_MODEL, LLM_SHARED_DESTINATION and
-                           LLM_SHARED_EXTRA_BODY (JSON).
+                           LLM_SHARED_EXTRA_BODY (JSON). ``destination`` is
+                           a label; users consent to "<label> (<host>)"
+                           (``access.shared_destination``).
                            api_key is required: for a server without auth, use
                            any non-empty value.
     LLM_ENCRYPTION_KEY     Fernet key protecting stored BYOK keys.

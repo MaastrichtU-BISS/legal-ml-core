@@ -42,9 +42,8 @@ While the version is 0.x, minor releases may contain breaking changes.
   logged.
 - An LLM job sends text only where its consent was given (BAIGLE #233). Start
   and the active-learning LLM seed record the acknowledged `destination` and
-  the lower-cased `host` of the key's base URL in the `llm_queue` message
-  (the shared key's `destination` is the operator's label, so a moved
-  `LLM_SHARED_BASE_URL` shows only in the host). If the key changed while the
+  the lower-cased `host` of the key's base URL (with `:port` when the URL
+  names one) in the `llm_queue` message. If the key changed while the
   job waited and now points somewhere else, or the project has no
   acknowledgement for where it points, the worker sends nothing: the job ends
   `failed` with `code` `destination_changed`, the new `destination`, and a
@@ -57,6 +56,17 @@ While the version is 0.x, minor releases may contain breaking changes.
   can't be pressed again. The
   acknowledgement's scope rule is one helper, `acknowledgement_scope(dataset)`,
   in `llm.access`.
+- Consent to the shared key follows its host (BAIGLE #262). The shared key's
+  `destination` (in `/status`, the acknowledgement, Start, the estimates and
+  `destination_changed`) is now `"<LLM_SHARED_DESTINATION> (<host>)"`, e.g.
+  `OpenRouter (openrouter.ai)`, or just the host when the label is empty or
+  already is the host; the host is lower-cased and keeps a port the URL names.
+  Pointing `LLM_SHARED_BASE_URL` at another host or port under the same label
+  therefore asks each Project again before any text is sent there, and a job
+  queued before the move is refused. **Upgrade note:** existing shared-key
+  acknowledgements were stored under the bare label, so after this release
+  each Project is asked once more to confirm the shared AI provider. No schema
+  change.
 
 ## [0.24.0] - 2026-11-27
 

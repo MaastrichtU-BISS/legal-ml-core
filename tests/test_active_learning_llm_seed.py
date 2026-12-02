@@ -82,8 +82,10 @@ def dataset_id(app, tmp_path):
 
 
 def _ack(client, headers, dataset_id):
+    # Like the panel, confirm the destination /status shows.
+    destination = client.get("/api/llm/status", headers=headers).get_json()["destination"]
     resp = client.post(
-        f"/api/llm/datasets/{dataset_id}/acknowledgement", json={"destination": DESTINATION}, headers=headers
+        f"/api/llm/datasets/{dataset_id}/acknowledgement", json={"destination": destination}, headers=headers
     )
     assert resp.status_code == 200, resp.get_json()
 
@@ -523,7 +525,7 @@ def test_an_llm_seed_records_the_host_it_checked(client, headers, dataset_id, fa
 def test_a_seed_whose_shared_endpoint_moved_under_the_same_name_sends_nothing(
     client, app, headers, dataset_id, fake_redis, provider
 ):
-    # The shared key's destination is the operator's label, so the host is checked too.
+    # The shared key's destination names its host, so the same label on another host differs.
     _ack(client, headers, dataset_id)
     assert _start_llm_seed(client, headers, dataset_id).status_code == 201
     app.config["LLM_SHARED_ENDPOINT"] = {
@@ -533,9 +535,10 @@ def test_a_seed_whose_shared_endpoint_moved_under_the_same_name_sends_nothing(
 
     _run_seed_job(fake_redis)
 
+    moved = f"{DESTINATION} (elsewhere.test)"
     seed = state(client, headers, dataset_id)["seed"]
-    assert (seed["status"], seed["code"], seed["destination"]) == ("failed", "destination_changed", DESTINATION)
-    assert seed["error"] == SEED_DESTINATION_CHANGED.format(destination=DESTINATION)
+    assert (seed["status"], seed["code"], seed["destination"]) == ("failed", "destination_changed", moved)
+    assert seed["error"] == SEED_DESTINATION_CHANGED.format(destination=moved)
     assert provider.calls == []
     assert LLMSuggestion.query.count() == 0
 

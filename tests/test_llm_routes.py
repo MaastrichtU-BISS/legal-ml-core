@@ -130,7 +130,10 @@ def _dataset(app, tasks=3, task_type="classification", owner_id=TEST_USER_ID):
         return dataset.id, ids
 
 
-def _ack(client, dataset_id, headers, destination=DESTINATION):
+def _ack(client, dataset_id, headers, destination=None):
+    # Like the panel, confirm the destination /status shows unless one is named.
+    if destination is None:
+        destination = client.get("/api/llm/status", headers=headers).get_json()["destination"]
     resp = client.post(
         f"/api/llm/datasets/{dataset_id}/acknowledgement",
         json={"destination": destination},
@@ -2922,7 +2925,7 @@ def test_start_records_the_host_it_checked(client, app, gated, fake_redis):
 def test_a_shared_endpoint_moved_under_the_same_name_while_queued_sends_nothing(
     client, app, gated, fake_redis, provider
 ):
-    # The shared key's destination is the operator's label, so the host is checked too.
+    # The shared key's destination names its host, so the same label on another host differs.
     dataset_id, _ = _dataset(app)
     _ack(client, dataset_id, gated)
     job_id = _start_job(client, dataset_id, gated)
@@ -2933,13 +2936,14 @@ def test_a_shared_endpoint_moved_under_the_same_name_while_queued_sends_nothing(
 
     _run(fake_redis)
 
+    moved = f"{DESTINATION} (elsewhere.test)"
     body = client.get(f"/api/llm/jobs/{job_id}", headers=gated).get_json()
     assert (body["status"], body["code"], body["destination"]) == (
         "failed",
         "destination_changed",
-        DESTINATION,
+        moved,
     )
-    assert body["error"] == llm_suggest.DESTINATION_CHANGED.format(destination=DESTINATION)
+    assert body["error"] == llm_suggest.DESTINATION_CHANGED.format(destination=moved)
     assert provider.calls == []
 
 
@@ -2955,6 +2959,105 @@ def test_a_host_in_another_case_is_the_same_host(client, app, gated, fake_redis,
     _run(fake_redis)
 
     assert client.get(f"/api/llm/jobs/{job_id}", headers=gated).get_json()["status"] == "completed"
+
+
+def _move_shared(app, base_url, label=None):
+    endpoint = {**app.config["LLM_SHARED_ENDPOINT"], "base_url": base_url}
+    if label is not None:
+        endpoint["destination"] = label
+    app.config["LLM_SHARED_ENDPOINT"] = endpoint
+
+
+@pytest.mark.parametrize(
+    "label, base_url, destination",
+    [
+        ("OpenRouter", "https://openrouter.ai/api/v1", "OpenRouter (openrouter.ai)"),
+        ("Campus LLM", "https://llm.test:8443/v1", "Campus LLM (llm.test:8443)"),
+        ("llm.test", "https://LLM.test/v1", "llm.test"),
+        ("LLM.Test", "https://llm.test/v1", "llm.test"),
+        ("  ", "https://llm.test/v1", "llm.test"),
+    ],
+)
+def test_the_shared_destination_names_its_host(client, app, gated, label, base_url, destination):
+    # Consent is kept per destination, so it must change when the host does (BAIGLE #262).
+    _move_shared(app, base_url, label)
+    assert client.get("/api/llm/status", headers=gated).get_json()["destination"] == destination
+
+
+def test_a_shared_endpoint_moved_to_another_host_needs_consent_again(
+    client, app, gated, fake_redis, provider
+):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    _move_shared(app, "https://elsewhere.test/v1")
+
+    url = f"/api/llm/status?dataset_id={dataset_id}"
+    body = client.get(url, headers=gated).get_json()
+    assert (body["destination"], body["acknowledged"]) == ("llm.test (elsewhere.test)", False)
+    resp = client.post(
+        f"/api/llm/datasets/{dataset_id}/annotate", json={"confirm_estimate": True}, headers=gated
+    )
+    assert resp.status_code == 409
+    assert resp.get_json()["code"] == "acknowledgement_required"
+    assert fake_redis.llen("llm_queue") == 0
+    assert provider.calls == []
+
+
+def test_a_shared_endpoint_moved_to_another_port_needs_consent_again(client, app, gated):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    _move_shared(app, "https://llm.test:8443/v1")
+    url = f"/api/llm/status?dataset_id={dataset_id}"
+    assert client.get(url, headers=gated).get_json()["acknowledged"] is False
+
+
+def test_a_shared_endpoint_moved_on_the_same_host_keeps_consent(client, app, gated):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    _move_shared(app, "https://llm.test/api/v2")
+    url = f"/api/llm/status?dataset_id={dataset_id}"
+    assert client.get(url, headers=gated).get_json()["acknowledged"] is True
+
+
+def test_a_shared_endpoint_moved_to_another_port_while_queued_sends_nothing(
+    client, app, gated, fake_redis, provider
+):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    job_id = _start_job(client, dataset_id, gated)
+    _move_shared(app, "https://llm.test:8443/v1")
+
+    _run(fake_redis)
+
+    body = client.get(f"/api/llm/jobs/{job_id}", headers=gated).get_json()
+    assert (body["status"], body["code"]) == ("failed", "destination_changed")
+    assert provider.calls == []
+
+
+@pytest.mark.parametrize(
+    "base_url, host",
+    [
+        ("https://LLM.Test/v1", "llm.test"),
+        ("https://llm.test:8443/v1", "llm.test:8443"),
+        ("https://Api.Example.org:443/v1", "api.example.org:443"),
+        ("not a url", ""),
+    ],
+)
+def test_a_credential_host_includes_its_port(base_url, host):
+    credential = access.Credential(
+        mode="byok", base_url=base_url, api_key="k", model="m", destination="d"
+    )
+    assert credential.host == host
+
+
+def test_a_credential_without_a_host_is_not_confirmed(app, monkeypatch):
+    monkeypatch.setattr(llm_suggest, "acknowledgement", lambda *args: object())
+    monkeypatch.setattr(llm_suggest, "acknowledgement_scope", lambda dataset: PROJECT)
+    credential = access.Credential(
+        mode="byok", base_url="https:///v1", api_key="k", model="m", destination="d"
+    )
+    task_info = {"destination": "d", "host": ""}
+    assert llm_suggest._consent(credential, TEST_USER_ID, None, task_info) == "unconfirmed"
 
 
 def _without_host(message):

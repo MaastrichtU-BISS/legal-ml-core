@@ -403,13 +403,12 @@ def _consent(credential, owner_id, dataset, task_info):
     """``"given"`` if the job may send text where the key now points,
     ``"changed"`` if it now points elsewhere, else ``"unconfirmed"``.
 
-    Start recorded the destination it checked and its host (the shared key's
-    destination is a label, so the host shows a moved shared endpoint). A
+    Start recorded the destination it checked and its host (with its port). A
     message without both, queued before they were recorded, can't show which
-    provider Start approved, so it is refused.
+    provider Start approved, so it is refused, as is a key naming no host.
     """
     destination, host = task_info.get("destination"), task_info.get("host")
-    if destination is None or host is None:
+    if destination is None or host is None or not credential.host:
         return "unconfirmed"
     if destination != credential.destination or host.lower() != credential.host:
         return "changed"
