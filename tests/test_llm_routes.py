@@ -2620,6 +2620,13 @@ def test_a_model_is_matched_exactly(client, outsider, key_check):
     assert LLMCredential.query.count() == 0
 
 
+def test_a_provider_listing_no_chat_models_saves_the_model_unchecked(client, outsider, key_check):
+    key_check.payload = {"data": [{"id": "text-embedding-3-small"}]}
+    resp = _put_key(client, outsider, model="my-model")
+    assert resp.status_code == 200
+    assert LLMCredential.query.one().model == "my-model"
+
+
 def test_a_good_key_with_a_listed_model_is_saved(client, outsider, key_check):
     key_check.payload = {"data": [{"id": "my-model"}]}
     resp = _put_key(client, outsider, model="  my-model  ")

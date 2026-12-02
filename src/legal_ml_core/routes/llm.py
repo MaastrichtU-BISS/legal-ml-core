@@ -344,7 +344,10 @@ def _check_with_provider(base_url, api_key, model):
         if refusal == "key_rejected":
             raise ApiError(400, LISTING_MESSAGES["key_rejected"], code="key_rejected")
         return
-    if model not in {entry["id"] for entry in models}:
+    listed = {entry["id"] for entry in models}
+    # No chat model listed says nothing about this one: saved unchecked, as the
+    # Settings form does.
+    if listed and model not in listed:
         current_app.logger.info("key check for %s: model_unknown", host)
         raise ApiError(
             400,
