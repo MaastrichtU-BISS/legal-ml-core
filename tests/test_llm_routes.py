@@ -1161,8 +1161,10 @@ def test_start_queues_uuid_ids_as_strings(client, app, gated, fake_redis, ids_lo
 
 
 # The sample a job labels is the queue the annotation view serves (BAIGLE #242):
-# item 0 unscored, then scores whose order is not row order.
-QUEUE_SCORES = [None, 0.2, 0.9, 0.5, 0.7]
+# scores whose order is not row order, a tie and two unscored rows.
+QUEUE_SCORES = [None, 0.2, 0.9, 0.5, 0.7, None, 0.5]
+# Rows by the queue: best first, ties and the unscored in row order.
+QUEUE_ROWS = [2, 4, 3, 6, 1, 0, 5]
 
 
 def _scored_dataset(app, scores=QUEUE_SCORES):
@@ -1195,7 +1197,7 @@ def test_start_queues_the_sample_in_the_order_the_queue_serves_it(client, app, g
     )
     assert resp.status_code == 202
     job = json.loads(fake_redis.lindex("llm_queue", 0))
-    assert job["task_ids"] == _walk_queue(client, gated)
+    assert job["task_ids"] == [str(task_ids[row]) for row in QUEUE_ROWS] == _walk_queue(client, gated)
 
 
 def test_the_estimate_counts_a_scored_sample_as_before(client, app, gated):

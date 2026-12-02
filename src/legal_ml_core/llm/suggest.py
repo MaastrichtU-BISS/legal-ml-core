@@ -9,7 +9,6 @@ import logging
 import time
 import uuid
 
-from ..annotation_queue import queue_order
 from ..db import db
 from ..models import AnnotationTask, Dataset, LLMPrompt, LLMSuggestion
 from ..queue_contract import (
@@ -288,13 +287,17 @@ def process_llm_annotation_task(task_info, redis_client):
         _set_status(redis_client, job_id, status="failed", error="Dataset not found.")
         return
 
-    tasks = queue_order(
+    # In the order Start queued them, the queue's order then (BAIGLE #242): a
+    # rescore while the job waits doesn't reorder a sample the user confirmed.
+    queued = {str(task_id): rank for rank, task_id in enumerate(task_info["task_ids"])}
+    tasks = sorted(
         AnnotationTask.query.filter(
             AnnotationTask.dataset_id == dataset.id,
             AnnotationTask.id.in_(task_info["task_ids"]),
             AnnotationTask.status == "pending",
-        )
-    ).all()
+        ).all(),
+        key=lambda task: queued[str(task.id)],
+    )
     _set_status(redis_client, job_id, status="running", total=len(tasks), done=0)
 
     def progress(result):

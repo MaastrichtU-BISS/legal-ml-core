@@ -20,9 +20,10 @@ While the version is 0.x, minor releases may contain breaking changes.
   order, as `GET /api/annotation/projects/<id>/queue/next` does. It used row
   order, so a job stopped part way (`provider_limited`, `budget_exhausted`) on
   a scored queue had labelled items other than the ones shown next. Start's
-  `llm_queue` message lists `task_ids` in that order; `POST .../suggestions`
-  and the estimate select the same items as before. The order is one helper,
-  `queue_order(query)`, in `annotation_queue`.
+  `llm_queue` message lists `task_ids` in that order and the worker keeps it,
+  so a rescore while the job waits doesn't reorder the sample; `POST
+  .../suggestions` and the estimate select the same items as before. The order
+  is one helper, `queue_order(query)`, in `annotation_queue`.
 
 ## [0.24.0] - 2026-11-27
 
