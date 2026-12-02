@@ -1160,6 +1160,56 @@ def test_start_queues_uuid_ids_as_strings(client, app, gated, fake_redis, ids_lo
     assert sorted(job["task_ids"]) == sorted(task_ids)
 
 
+# The sample a job labels is the queue the annotation view serves (BAIGLE #242):
+# scores whose order is not row order, a tie and two unscored rows.
+QUEUE_SCORES = [None, 0.2, 0.9, 0.5, 0.7, None, 0.5]
+# Rows by the queue: best first, ties and the unscored in row order.
+QUEUE_ROWS = [2, 4, 3, 6, 1, 0, 5]
+
+
+def _scored_dataset(app, scores=QUEUE_SCORES):
+    dataset_id, task_ids = _dataset(app, tasks=len(scores))
+    with app.app_context():
+        for task_id, score in zip(task_ids, scores):
+            db.session.get(AnnotationTask, task_id).score = score
+        db.session.commit()
+    return dataset_id, task_ids
+
+
+def _walk_queue(client, headers):
+    """The ids ``/queue/next`` serves one after another, skipping each to reach the next."""
+    served = []
+    while True:
+        body = client.get(f"/api/annotation/projects/{PROJECT}/queue/next", headers=headers).get_json()
+        if body["task"] is None:
+            return served
+        served.append(str(body["task"]["id"]))
+        client.post(f"/api/annotation/tasks/{body['task']['id']}/skip", headers=headers)
+
+
+def test_start_queues_the_sample_in_the_order_the_queue_serves_it(client, app, gated, fake_redis):
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    resp = client.post(
+        f"/api/llm/datasets/{dataset_id}/annotate",
+        json={"confirm_estimate": True, "task_ids": list(reversed(task_ids))},
+        headers=gated,
+    )
+    assert resp.status_code == 202
+    job = json.loads(fake_redis.lindex("llm_queue", 0))
+    assert job["task_ids"] == [str(task_ids[row]) for row in QUEUE_ROWS] == _walk_queue(client, gated)
+
+
+def test_the_estimate_counts_a_scored_sample_as_before(client, app, gated):
+    dataset_id, task_ids = _scored_dataset(app)
+    body = client.post(
+        f"/api/llm/datasets/{dataset_id}/annotate/estimate",
+        json={"task_ids": task_ids[:3]},
+        headers=gated,
+    ).get_json()
+    assert body["tasks"] == 3
+
+
 def test_keys_never_enter_the_queue(client, app, outsider, fake_redis):
     dataset_id, _ = _dataset(app)
     _save_key(client, outsider)

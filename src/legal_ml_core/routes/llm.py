@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from flask import Blueprint, current_app, jsonify, request
 
+from ..annotation_queue import queue_order
 from ..auth import get_jwt, get_jwt_identity, jwt_required
 from ..db import db
 from ..llm.access import (
@@ -186,7 +187,7 @@ def _pending_tasks(dataset, task_ids=None):
         if not isinstance(task_ids, list):
             raise ApiError(400, "task_ids must be a list.")
         query = query.filter(AnnotationTask.id.in_(task_ids))
-    return query.order_by(AnnotationTask.item_index).all()
+    return queue_order(query).all()
 
 
 @llm_bp.route("/status", methods=["GET"])

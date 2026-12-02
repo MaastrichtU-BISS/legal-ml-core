@@ -6,7 +6,7 @@ import json
 from ..db import db
 from ..models import Dataset, AnnotationTask
 from ..active_learning.loop import reset_loops
-from ..annotation_queue import confirmed_label_counts, ensure_project_tasks
+from ..annotation_queue import confirmed_label_counts, ensure_project_tasks, queue_order
 from ..annotation_format import (
     SPAN_TYPES,
     AssignmentError,
@@ -69,7 +69,7 @@ def get_next_annotation_task(project_id):
     candidates = tasks.filter(
         AnnotationTask.status.in_(statuses), AnnotationTask.is_holdout.is_(holdout_mode)
     )
-    task = candidates.order_by(AnnotationTask.score.desc().nulls_last(), AnnotationTask.item_index).first()
+    task = queue_order(candidates).first()
     total_tasks = tasks.count()
     annotated_tasks = tasks.filter(AnnotationTask.status == "annotated").count()
 

@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from legal_ml_core import LLMCredential, LLMSuggestion, db, free_model_for, is_free_model
+from legal_ml_core import AnnotationTask, LLMCredential, LLMSuggestion, db, free_model_for, is_free_model
 from legal_ml_core.llm import client as llm_client, suggest
 from legal_ml_core.llm.client import ProviderRateLimited, parse_rate_limit
 from legal_ml_core.llm.suggest import process_llm_annotation_task
@@ -20,6 +20,8 @@ from tests.test_llm_routes import (  # noqa: F401 - fixtures used by name
     _dataset,
     _list_models,
     _save_key,
+    QUEUE_ROWS,
+    _scored_dataset,
     _start_job,
     _suggest,
     gated,
@@ -631,6 +633,30 @@ def _run_job(client, app, gated, fake_redis, tasks=3):
     job_id = _start_job(client, dataset_id, gated)
     process_llm_annotation_task(json.loads(fake_redis.rpop("llm_queue")), fake_redis)
     return client.get(f"/api/llm/jobs/{job_id}", headers=gated).get_json(), job_id
+
+
+def test_a_job_stopped_by_the_daily_limit_labelled_the_first_items_the_queue_serves(
+    client, app, gated, fake_redis, limited
+):
+    # BAIGLE #242: "Only the next 3 items", sent in another order; two get the
+    # AI's label, then the free daily allowance runs out.
+    limited.answers = [(200, {}, None), (200, {}, None), PER_DAY]
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    sample = [task_ids[row] for row in QUEUE_ROWS[:3]]
+    resp = client.post(
+        f"/api/llm/datasets/{dataset_id}/annotate",
+        json={"confirm_estimate": True, "task_ids": [str(i) for i in reversed(sample)]},
+        headers=gated,
+    )
+    job_id = resp.get_json()["job_id"]
+    # A rescore while the job waits doesn't reorder the sample Start confirmed.
+    db.session.get(AnnotationTask, sample[2]).score = 0.99
+    db.session.commit()
+    process_llm_annotation_task(json.loads(fake_redis.rpop("llm_queue")), fake_redis)
+    assert client.get(f"/api/llm/jobs/{job_id}", headers=gated).get_json()["status"] == "provider_limited"
+    suggested = [str(row.task_id) for row in LLMSuggestion.query.order_by(LLMSuggestion.created_at)]
+    assert suggested == [str(i) for i in sample[:2]]
 
 
 def test_the_worker_waits_out_a_per_minute_limit_and_carries_on(

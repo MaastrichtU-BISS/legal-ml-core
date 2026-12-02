@@ -52,6 +52,14 @@ ALL_ROWS_QUEUED = "all_rows_queued"
 FILE_LABEL_SOURCE = "file"
 
 
+def queue_order(query):
+    """``query`` over tasks in the order the annotation queue serves them: scored
+    items first, best first, then unscored ones in row order. An LLM job labels its
+    sample in this order, so a job that stops part way has labelled the items the
+    annotator sees next (BAIGLE #242)."""
+    return query.order_by(AnnotationTask.score.desc().nulls_last(), AnnotationTask.item_index)
+
+
 def _find_column(df, name):
     """The column of ``df`` called ``name``, ignoring case, else ``None``."""
     for column in df.columns:

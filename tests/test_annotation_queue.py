@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 
 from legal_ml_core import AnnotationTask, Dataset, Model, TrainingJob, db
-from legal_ml_core.annotation_queue import create_annotation_tasks, has_ner_examples, ner_examples
+from legal_ml_core.annotation_queue import create_annotation_tasks, has_ner_examples, ner_examples, queue_order
 from legal_ml_core.compute.tasks import process_training_task
 from tests.conftest import TEST_USER_ID
 
@@ -632,3 +632,12 @@ def test_making_a_classification_model_creates_no_tasks(client, auth_headers, ap
 
     assert resp.status_code == 201, resp.get_json()
     assert AnnotationTask.query.filter_by(dataset_id=dataset_id).count() == 0
+
+
+def test_the_queue_order_puts_unscored_rows_last_on_postgres():
+    """Postgres sorts NULL first in DESC; SQLite, which the tests run on, last (BAIGLE #242)."""
+    from sqlalchemy import select
+    from sqlalchemy.dialects import postgresql
+
+    sql = str(queue_order(select(AnnotationTask)).compile(dialect=postgresql.dialect()))
+    assert "ORDER BY annotation_tasks.score DESC NULLS LAST, annotation_tasks.item_index" in sql
