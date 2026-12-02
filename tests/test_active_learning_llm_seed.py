@@ -113,6 +113,18 @@ def test_starting_with_an_llm_seed_queues_one_job_on_a_pool_sample(client, heade
     assert holdout and not holdout & set(job["task_ids"])
 
 
+def test_an_llm_seed_queues_uuid_ids_as_strings(client, headers, dataset_id, fake_redis, ids_load_as_uuids):
+    _ack(client, headers, dataset_id)
+
+    resp = _start_llm_seed(client, headers, dataset_id)
+
+    assert resp.status_code == 201, resp.get_json()
+    [job] = _queued(fake_redis)
+    assert job["dataset_id"] == dataset_id
+    pool = {task.id for task in AnnotationTask.query.filter_by(dataset_id=dataset_id)}
+    assert len(job["task_ids"]) == 18 and set(job["task_ids"]) <= pool
+
+
 def test_an_llm_seed_needs_the_reviewed_estimate(client, headers, dataset_id, fake_redis):
     _ack(client, headers, dataset_id)
 

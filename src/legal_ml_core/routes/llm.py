@@ -821,15 +821,16 @@ def start_annotation(dataset_id):
         if estimate["free_model"]:
             # Start uses up the free allowance; the next estimate reads it again.
             forget_openrouter_allowance(credential.base_url, credential.api_key)
+        # ids are uuid.UUID on Postgres; the queue message is JSON.
         redis_client.lpush(
             "llm_queue",
             json.dumps(
                 {
                     "job_id": job_id,
-                    "dataset_id": dataset.id,
+                    "dataset_id": str(dataset.id),
                     "owner_id": owner_id,
                     "mode": credential.mode,
-                    "task_ids": [task.id for task in tasks],
+                    "task_ids": [str(task.id) for task in tasks],
                 }
             ),
         )

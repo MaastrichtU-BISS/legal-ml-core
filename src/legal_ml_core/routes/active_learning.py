@@ -151,12 +151,13 @@ def _llm_seed_job(dataset, credential):
             byok_available=True,
             estimate=estimate,
         )
+    # ids are uuid.UUID on Postgres; the queue message is JSON.
     job = {
         "job_id": str(uuid.uuid4()),
-        "dataset_id": dataset.id,
+        "dataset_id": str(dataset.id),
         "owner_id": str(get_jwt_identity()),
         "mode": credential.mode,
-        "task_ids": [task.id for task in tasks],
+        "task_ids": [str(task.id) for task in tasks],
         "seed_batch_size": dataset.al_config.batch_size,
     }
     # One LLM job per owner on the shared worker; last, so a refusal above claims nothing.
