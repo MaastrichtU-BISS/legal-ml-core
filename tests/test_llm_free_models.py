@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import pytest
 
 from legal_ml_core import AnnotationTask, LLMCredential, LLMSuggestion, db, free_model_for, is_free_model
+from legal_ml_core.models import LLMAcknowledgement
 from legal_ml_core.llm import client as llm_client, suggest
 from legal_ml_core.llm.client import ProviderRateLimited, parse_rate_limit
 from legal_ml_core.llm.suggest import process_llm_annotation_task
@@ -14,6 +15,7 @@ from legal_ml_core.queue_contract import llm_active_job_key, llm_job_status_key
 from tests.conftest import TEST_USER_ID
 from tests.test_llm_routes import (  # noqa: F401 - fixtures used by name
     DESTINATION,
+    PROJECT,
     SECRET,
     FakeProvider,
     _ack,
@@ -735,12 +737,16 @@ def test_a_provider_limited_seed_job_still_orders_what_it_suggested(
     monkeypatch.setattr(suggest, "_order_seed", lambda dataset, info: ordered.append(info["job_id"]))
     limited.answers = [PER_DAY]
     dataset_id, task_ids = _dataset(app, tasks=1)
+    db.session.add(LLMAcknowledgement(owner_id=TEST_USER_ID, scope_id=PROJECT, destination=DESTINATION))
+    db.session.commit()
     process_llm_annotation_task(
         {
             "job_id": "j1",
             "dataset_id": dataset_id,
             "owner_id": TEST_USER_ID,
             "mode": "shared",
+            "destination": DESTINATION,
+            "host": "llm.test",
             "task_ids": task_ids,
             "seed_batch_size": 1,
         },

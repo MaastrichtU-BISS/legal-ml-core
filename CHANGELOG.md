@@ -24,6 +24,56 @@ While the version is 0.x, minor releases may contain breaking changes.
   so a rescore while the job waits doesn't reorder the sample; `POST
   .../suggestions` and the estimate select the same items as before. The order
   is one helper, `queue_order(query)`, in `annotation_queue`.
+- `PUT /api/llm/key` asks the provider before saving (BAIGLE #240): it lists
+  the provider's chat models with the key, as `POST /api/llm/models` does. A
+  key the provider rejects is 400 `key_rejected`, and a model id the listing
+  doesn't contain (matched exactly) is 400 `model_unknown`; nothing is saved,
+  and a key saved before stays as it was. `PATCH /api/llm/key` checks the new
+  model the same way with the saved key. A provider that doesn't list its
+  models or can't be reached can't be checked, so the key or model is saved
+  unchecked. PUT also refuses, before asking, a key with characters no header
+  can carry (400 `invalid_request`) and a base URL with a query, fragment,
+  bad port or malformed IPv6 literal (400 `base_url_refused`), as `/models`
+  does, and only then encrypts it. PUT refuses a model with a NUL or lone
+  surrogate as `PATCH` does, and its missing, blank or too-long fields are
+  `invalid_request` too. `PATCH` answers 409 `key_changed` if the
+  key is replaced while the model is checked, and holds no transaction open
+  while the provider answers. The key and the provider's answer are never
+  logged.
+- An LLM job sends text only where its consent was given (BAIGLE #233). Start
+  and the active-learning LLM seed record the acknowledged `destination` and
+  the endpoint (`host`) of the key's base URL in the `llm_queue` message. If the key changed while the
+  job waited and now points somewhere else, or the project has no
+  acknowledgement for where it points, the worker sends nothing: the job ends
+  `failed` with `code` `destination_changed`, the new `destination`, and a
+  message asking to confirm it; labels made before stay. The message says the
+  AI provider changed only when the destination or host did; otherwise it
+  says BAIGLE couldn't confirm the destination. A message queued before this
+  release has no `destination` or `host`, so it can't show which provider
+  Start approved, and is refused the same way. A refused active-learning seed says
+  to confirm the provider before using AI suggestions again, since its Start
+  can't be pressed again. The
+  acknowledgement's scope rule is one helper, `acknowledgement_scope(dataset)`,
+  in `llm.access`.
+- Consent to the shared key follows its host (BAIGLE #262). The shared key's
+  `destination` (in `/status`, the acknowledgement, Start, the estimates and
+  `destination_changed`) is now `"<LLM_SHARED_DESTINATION> (<host>)"`, e.g.
+  `OpenRouter (openrouter.ai)`, or just the host when the label is empty or
+  already is the host. The endpoint (`llm.access.url_host`) is the lower-cased
+  host, an IPv6 address in brackets, with `:port` only for a port other than
+  the scheme's default and an `http://` prefix when the scheme isn't https.
+  `LLM_SHARED_DESTINATION` is optional, and a base URL naming no usable host
+  turns the shared key off. Pointing `LLM_SHARED_BASE_URL` at another host or port under the same label
+  therefore asks each Project again before any text is sent there, and a job
+  queued before the move is refused. An own key's `destination` is the same
+  endpoint, so moving it to another port or scheme asks again too.
+  **Upgrade note:** existing shared-key acknowledgements were stored under the
+  bare label, so after this release each Project is asked once more to confirm
+  the shared AI provider (unless the old label already was exactly the new
+  destination, e.g. a label equal to the host), and shared-key jobs already queued at deploy carry
+  the old label and are refused once: start them again. Own keys on a
+  non-default port are asked once more; own keys on the default port keep
+  their acknowledgement. No schema change.
 
 ## [0.24.0] - 2026-11-27
 

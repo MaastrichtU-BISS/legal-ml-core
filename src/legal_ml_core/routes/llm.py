@@ -14,6 +14,7 @@ from ..db import db
 from ..llm.access import (
     CredentialError,
     acknowledgement,
+    acknowledgement_scope,
     decrypt_key,
     encrypt_key,
     resolve_credential,
@@ -147,10 +148,6 @@ def _labelable_dataset(dataset_id):
     return dataset
 
 
-def _scope_id(dataset):
-    return str(dataset.project_id or dataset.id)
-
-
 def _credential():
     credential = resolve_credential(_owner(), get_jwt())
     if credential is None:
@@ -166,7 +163,7 @@ def _credential():
 def _ready_credential(dataset):
     """A usable credential whose destination this project has acknowledged."""
     credential = _credential()
-    if acknowledgement(_owner(), _scope_id(dataset), credential.destination) is None:
+    if acknowledgement(_owner(), acknowledgement_scope(dataset), credential.destination) is None:
         raise ApiError(
             409,
             f"Confirm that this project's text may be sent to {credential.destination}.",
@@ -248,7 +245,7 @@ def status():
         dataset = _dataset(dataset_id)
         body["acknowledged"] = bool(
             credential
-            and acknowledgement(owner_id, _scope_id(dataset), credential.destination)
+            and acknowledgement(owner_id, acknowledgement_scope(dataset), credential.destination)
         )
     return jsonify(body), 200
 
@@ -262,13 +259,24 @@ def save_key():
     model = data.get("model")
     for value in (api_key, base_url, model):
         if not isinstance(value, str) or not value.strip():
-            raise ApiError(400, "api_key, base_url and model are required.")
+            raise ApiError(400, "api_key, base_url and model are required.", code="invalid_request")
     if len(base_url) > 500 or len(model) > 255:
-        raise ApiError(400, "base_url or model is too long.")
+        raise ApiError(400, "base_url or model is too long.", code="invalid_request")
 
     base_url = base_url.strip().rstrip("/")
-    validate_byok_url(base_url)
-    encrypted = encrypt_key(api_key.strip())
+    api_key = api_key.strip()
+    model = model.strip()
+    # As PATCH does: no NUL or lone surrogate, which no database can store.
+    if not _storable_text(model, 255):
+        raise ApiError(400, "The model name has characters it can't contain.", code="invalid_request")
+    # The key's characters and the URL first, so neither can fail the encryption
+    # or reach the provider; then the encryption, so a deployment without an
+    # encryption key fails before the provider is asked.
+    if not API_KEY_PATTERN.fullmatch(api_key):
+        raise ApiError(400, BAD_KEY, code="invalid_request")
+    _check_base_url(base_url)
+    encrypted = encrypt_key(api_key)
+    _check_with_provider(base_url, api_key, model)
 
     owner_id = _owner()
     row = LLMCredential.query.filter_by(owner_id=owner_id).first()
@@ -277,7 +285,7 @@ def save_key():
         db.session.add(row)
     row.encrypted_key = encrypted
     row.base_url = base_url
-    row.model = model.strip()
+    row.model = model
     db.session.commit()
     # The key itself is never returned.
     return jsonify({"base_url": row.base_url, "model": row.model}), 200
@@ -286,7 +294,8 @@ def save_key():
 @llm_bp.route("/key", methods=["PATCH"])
 @jwt_required()
 def change_key_model():
-    """Change only the saved key's model; the key is never decrypted or returned."""
+    """Change only the saved key's model, once the provider lists it; the key is
+    never returned."""
     data = _strict_object_body()
     model = data.get("model") if data is not None else None
     trimmed = model.strip() if isinstance(model, str) else ""
@@ -300,22 +309,74 @@ def change_key_model():
     row = LLMCredential.query.filter_by(owner_id=owner_id).first()
     if row is None:
         raise ApiError(404, "There is no saved API key.", code="no_saved_key")
-    # Update by statement: a DELETE in another tab before it means 0 rows,
-    # answered as 404, not a 500. The base URL is read back after the update, in
-    # the same transaction: the update's row lock holds off a concurrent PUT, so
-    # the answer describes the row that changed.
-    changed = LLMCredential.query.filter_by(owner_id=owner_id).update(
-        {"model": trimmed}, synchronize_session=False
-    )
-    base_url = (
-        db.session.query(LLMCredential.base_url).filter_by(owner_id=owner_id).scalar()
-        if changed
-        else None
-    )
+    ciphertext = row.encrypted_key
+    saved_url, saved_key = _saved_key(row)
+    # The provider may take seconds to answer: no read transaction stays open
+    # meanwhile.
     db.session.commit()
-    if not changed or base_url is None:
+    _check_base_url(saved_url)
+    _check_with_provider(saved_url, saved_key, trimmed)
+    # Only the key that was checked takes the model: a PUT or DELETE from another
+    # tab in between means 0 rows, answered as 409 or 404, not a 500.
+    changed = LLMCredential.query.filter_by(
+        owner_id=owner_id, encrypted_key=ciphertext, base_url=saved_url
+    ).update({"model": trimmed}, synchronize_session=False)
+    still_saved = changed or LLMCredential.query.filter_by(owner_id=owner_id).count() > 0
+    db.session.commit()
+    if not changed and still_saved:
+        raise ApiError(
+            409,
+            "Your key changed while the model was being checked. Choose the model again.",
+            code="key_changed",
+        )
+    if not changed:
         raise ApiError(404, "There is no saved API key.", code="no_saved_key")
-    return jsonify({"base_url": base_url, "model": trimmed}), 200
+    return jsonify({"base_url": saved_url, "model": trimmed}), 200
+
+
+def _check_with_provider(base_url, api_key, model):
+    """Refuse a key the provider rejects, or a model it doesn't list (BAIGLE #240).
+
+    A provider that can't be asked, because it doesn't list its models or
+    doesn't answer, is no refusal: the key is saved unchecked. Neither the key
+    nor the provider's answer is logged, and refusals are raised outside
+    ``except`` blocks, as in ``list_models``.
+    """
+    refusal = None
+    try:
+        models = list_chat_models(base_url, api_key)
+    except ModelListError as exc:
+        refusal = exc.code
+    host = urlsplit(base_url).hostname
+    if refusal is not None:
+        current_app.logger.info("key check for %s: %s", host, refusal)
+        if refusal == "key_rejected":
+            raise ApiError(400, LISTING_MESSAGES["key_rejected"], code="key_rejected")
+        return
+    listed = {entry["id"] for entry in models}
+    # No chat model listed says nothing about this one: saved unchecked, as the
+    # Settings form does.
+    if listed and model not in listed:
+        current_app.logger.info("key check for %s: model_unknown", host)
+        raise ApiError(
+            400,
+            f'The provider doesn\'t offer a model called "{model}". Choose one from its list.',
+            code="model_unknown",
+        )
+
+
+def _saved_key(row):
+    """``(base_url, api_key)`` of a saved key, or ``saved_key_unreadable``."""
+    unreadable = None
+    try:
+        api_key = decrypt_key(row.encrypted_key)
+    except CredentialError as exc:
+        unreadable = str(exc)
+    if unreadable is None and not API_KEY_PATTERN.fullmatch(api_key):
+        unreadable = LISTING_MESSAGES["saved_key_unreadable"]
+    if unreadable is not None:
+        raise ApiError(400, unreadable, code="saved_key_unreadable")
+    return row.base_url, api_key
 
 
 def _strict_object_body():
@@ -365,16 +426,7 @@ def _models_request(data):
         row = LLMCredential.query.filter_by(owner_id=_owner()).first()
         if row is None:
             raise ApiError(400, "There is no saved API key.", code="no_saved_key")
-        unreadable = None
-        try:
-            api_key = decrypt_key(row.encrypted_key)
-        except CredentialError as exc:
-            unreadable = str(exc)
-        if unreadable is None and not API_KEY_PATTERN.fullmatch(api_key):
-            unreadable = LISTING_MESSAGES["saved_key_unreadable"]
-        if unreadable is not None:
-            raise ApiError(400, unreadable, code="saved_key_unreadable")
-        return row.base_url, api_key
+        return _saved_key(row)
 
     api_key = data.get("api_key")
     base_url = data.get("base_url")
@@ -467,7 +519,7 @@ def acknowledge(dataset_id):
         )
 
     owner_id = _owner()
-    scope_id = _scope_id(dataset)
+    scope_id = acknowledgement_scope(dataset)
     row = acknowledgement(owner_id, scope_id, credential.destination)
     if row is None:
         row = LLMAcknowledgement(
@@ -831,6 +883,10 @@ def start_annotation(dataset_id):
                     "dataset_id": str(dataset.id),
                     "owner_id": owner_id,
                     "mode": credential.mode,
+                    # Where the user agreed the text may go; the worker sends
+                    # nowhere else (BAIGLE #233).
+                    "destination": credential.destination,
+                    "host": credential.host,
                     "task_ids": [str(task.id) for task in tasks],
                 }
             ),

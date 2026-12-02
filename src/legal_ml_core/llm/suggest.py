@@ -18,7 +18,13 @@ from ..queue_contract import (
     refresh_llm_job,
     release_llm_job,
 )
-from .access import CredentialError, credential_for_mode, free_without_paid_fallback
+from .access import (
+    CredentialError,
+    acknowledgement,
+    acknowledgement_scope,
+    credential_for_mode,
+    free_without_paid_fallback,
+)
 from .client import LLMError, ProviderRateLimited, estimate_tokens
 from .config import int_setting
 from .metering import usage_meter
@@ -316,6 +322,23 @@ def process_llm_annotation_task(task_info, redis_client):
         credential = credential_for_mode(owner_id, task_info["mode"])
         if credential is None:
             raise CredentialError("The LLM key for this job is no longer available.")
+        consent = _consent(credential, owner_id, dataset, task_info)
+        if consent != "given":
+            # Nothing is sent; labels made before stay (BAIGLE #233).
+            seed = bool(task_info.get("seed_batch_size"))
+            if consent == "changed":
+                refusal = SEED_DESTINATION_CHANGED if seed else DESTINATION_CHANGED
+            else:
+                refusal = SEED_NOT_CONFIRMED if seed else NOT_CONFIRMED
+            _set_status(
+                redis_client,
+                job_id,
+                status="failed",
+                error=refusal.format(destination=credential.destination),
+                code="destination_changed",
+                destination=credential.destination,
+            )
+            return
         suggest_tasks(
             dataset,
             tasks,
@@ -350,6 +373,48 @@ def process_llm_annotation_task(task_info, redis_client):
     else:
         _order_seed(dataset, task_info)
         _set_status(redis_client, job_id, status="completed")
+
+
+DESTINATION_CHANGED = (
+    "The AI provider changed since this job started. Confirm that this project's "
+    "text may be sent to {destination}, then start the job again."
+)
+# A seed's Start can't be pressed again: active learning is already running.
+# The panel adds that the first batch stays in random order.
+SEED_DESTINATION_CHANGED = (
+    "The AI provider changed since the first batch was queued, so nothing was "
+    "sent. Confirm that this project's text may be sent to {destination} before "
+    "using AI suggestions again."
+)
+
+# Refused, but nothing is known to have changed: the message has no recorded
+# destination or host, or the acknowledgement is gone.
+NOT_CONFIRMED = (
+    "BAIGLE couldn't confirm that this project's text may be sent to {destination}. "
+    "Confirm it, then start the job again."
+)
+SEED_NOT_CONFIRMED = (
+    "BAIGLE couldn't confirm that this project's text may be sent to {destination}, "
+    "so nothing was sent. Confirm it before using AI suggestions again."
+)
+
+
+def _consent(credential, owner_id, dataset, task_info):
+    """``"given"`` if the job may send text where the key now points,
+    ``"changed"`` if it now points elsewhere, else ``"unconfirmed"``.
+
+    Start recorded the destination it checked and its endpoint (``url_host``). A
+    message without both, queued before they were recorded, can't show which
+    provider Start approved, so it is refused, as is a key naming no host.
+    """
+    destination, host = task_info.get("destination"), task_info.get("host")
+    if destination is None or host is None or not credential.host:
+        return "unconfirmed"
+    if destination != credential.destination or host.lower() != credential.host:
+        return "changed"
+    if acknowledgement(owner_id, acknowledgement_scope(dataset), credential.destination) is None:
+        return "unconfirmed"
+    return "given"
 
 
 def _order_seed(dataset, task_info):

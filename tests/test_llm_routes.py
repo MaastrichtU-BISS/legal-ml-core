@@ -26,8 +26,11 @@ from legal_ml_core import (
     purge_owner_llm_data,
 )
 from legal_ml_core.llm import access, client as llm_client, models_list
+from legal_ml_core.llm import suggest as llm_suggest
 from legal_ml_core.llm.prompts import DEFAULT_TEMPLATE
+from legal_ml_core.models import LLMAcknowledgement
 from legal_ml_core.llm.suggest import METER_DOWN_MESSAGE, process_llm_annotation_task
+from legal_ml_core.queue_contract import llm_active_job_key
 from legal_ml_core.routes import llm as llm_routes
 from tests.conftest import TEST_USER_ID
 
@@ -84,6 +87,9 @@ def llm_app(app, monkeypatch):
         and claims.get("email", "").endswith("@um.test"),
     )
     monkeypatch.setattr(access, "_is_public", lambda host: host != "internal.test")
+    # Saving a key asks the provider for its models (BAIGLE #240); here it can't
+    # be asked, so a key saves unchecked. ``key_check`` puts the real check back.
+    monkeypatch.setattr(llm_routes, "_check_with_provider", lambda *args: None)
     return app
 
 
@@ -124,7 +130,10 @@ def _dataset(app, tasks=3, task_type="classification", owner_id=TEST_USER_ID):
         return dataset.id, ids
 
 
-def _ack(client, dataset_id, headers, destination=DESTINATION):
+def _ack(client, dataset_id, headers, destination=None):
+    # Like the panel, confirm the destination /status shows unless one is named.
+    if destination is None:
+        destination = client.get("/api/llm/status", headers=headers).get_json()["destination"]
     resp = client.post(
         f"/api/llm/datasets/{dataset_id}/acknowledgement",
         json={"destination": destination},
@@ -258,16 +267,11 @@ def _change_model(client, headers, body):
     return client.patch("/api/llm/key", json=body, headers=headers)
 
 
-def test_changing_the_model_keeps_the_saved_key(client, app, outsider, monkeypatch):
+def test_changing_the_model_keeps_the_saved_key(client, app, outsider):
     _save_key(client, outsider)
     before = LLMCredential.query.one()
     ciphertext, base_url = before.encrypted_key, before.base_url
 
-    def no_decrypt(*args, **kwargs):
-        raise AssertionError("the key must not be decrypted")
-
-    monkeypatch.setattr(access, "decrypt_key", no_decrypt)
-    monkeypatch.setattr(llm_routes, "decrypt_key", no_decrypt)
     resp = _change_model(client, outsider, {"model": "  other-model  "})
     assert resp.status_code == 200
     assert resp.get_json() == {"base_url": base_url, "model": "other-model"}
@@ -407,8 +411,10 @@ def test_a_deeply_nested_body_is_a_400_not_a_500(client, outsider):
     assert resp.get_json()["code"] == "invalid_request"
 
 
-def test_the_answer_names_the_base_url_of_the_row_that_changed(client, outsider, monkeypatch):
-    """A PUT from another tab that lands after the lookup must not leave a stale URL in the answer."""
+def test_a_base_url_changed_after_the_lookup_is_key_changed(client, outsider, monkeypatch):
+    """A PUT from another tab that lands after the lookup changed the key the model
+    was checked against: the model isn't written to it, and the answer is 409, so
+    no stale URL is ever answered."""
     _save_key(client, outsider)
     # Unbound, so a column query like db.session.query(LLMCredential.base_url) stays one.
     real_filter_by = type(LLMCredential.query).filter_by
@@ -435,8 +441,11 @@ def test_the_answer_names_the_base_url_of_the_row_that_changed(client, outsider,
 
     monkeypatch.setattr(type(LLMCredential.query), "filter_by", filter_by)
     resp = _change_model(client, outsider, {"model": "mistral-small-latest"})
-    assert resp.status_code == 200
-    assert resp.get_json() == {"base_url": "https://api.mistral.ai/v1", "model": "mistral-small-latest"}
+    assert resp.status_code == 409
+    assert resp.get_json()["code"] == "key_changed"
+    db.session.expire_all()
+    row = LLMCredential.query.one()
+    assert (row.base_url, row.model) == ("https://api.mistral.ai/v1", "my-model")
 
 
 def test_a_key_removed_while_the_model_changes_is_404_not_a_500(client, outsider, monkeypatch):
@@ -1735,11 +1744,16 @@ def test_a_key_of_512_printable_characters_is_accepted(client, outsider, listing
 
 
 def test_a_saved_key_that_cant_be_sent_is_unreadable(client, outsider, listing):
-    client.put(
-        "/api/llm/key",
-        json={"api_key": "sk-​hidden", "base_url": "https://api.example.org/v1", "model": "m"},
-        headers=outsider,
+    # Saved before PUT refused such a key (BAIGLE #240).
+    db.session.add(
+        LLMCredential(
+            owner_id=TEST_USER_ID,
+            encrypted_key=access.encrypt_key("sk-​hidden"),
+            base_url="https://api.example.org/v1",
+            model="m",
+        )
     )
+    db.session.commit()
     resp = _list_models(client, outsider, {"use_saved_key": True})
     _refusal(resp, 400, "saved_key_unreadable")
     assert "hidden" not in resp.get_data(as_text=True)
@@ -2552,3 +2566,689 @@ def test_tls_trickled_body_is_cut_at_the_deadline(tls_server):
     elapsed = _timed_refusal(server, "provider_unreachable", budget=1.0)
     print(f"trickled TLS body refused after {elapsed:.2f}s")
     assert elapsed < 1.5
+
+
+# Saving a key asks the provider first (BAIGLE #240)
+
+
+@pytest.fixture
+def key_check(listing, monkeypatch):
+    """The real provider check, against ``listing``."""
+    monkeypatch.setattr(llm_routes, "_check_with_provider", CHECK_WITH_PROVIDER)
+    return listing
+
+
+CHECK_WITH_PROVIDER = llm_routes._check_with_provider
+
+
+def _put_key(client, headers, model="my-model", api_key=SECRET, base_url="https://api.example.org/v1"):
+    return client.put(
+        "/api/llm/key",
+        json={"api_key": api_key, "base_url": base_url, "model": model},
+        headers=headers,
+    )
+
+
+def test_a_key_the_provider_rejects_is_not_saved(client, outsider, key_check):
+    key_check.status = 401
+    _refusal(_put_key(client, outsider), 400, "key_rejected")
+    assert LLMCredential.query.count() == 0
+    assert key_check.calls[0]["url"] == "https://api.example.org/v1/models"
+
+
+def test_a_rejected_key_leaves_the_saved_one_alone(client, outsider, key_check):
+    key_check.payload = {"data": [{"id": "my-model"}]}
+    assert _put_key(client, outsider).status_code == 200
+    before = LLMCredential.query.one()
+    ciphertext = before.encrypted_key
+
+    key_check.status = 403
+    body = _refusal(
+        _put_key(client, outsider, "other", base_url="https://other.example.net/v1"), 400, "key_rejected"
+    )
+    assert body["error"] == models_list.MESSAGES["key_rejected"]
+    db.session.expire_all()
+    row = LLMCredential.query.one()
+    assert (row.encrypted_key, row.base_url, row.model) == (
+        ciphertext,
+        "https://api.example.org/v1",
+        "my-model",
+    )
+
+
+def test_a_good_key_with_a_made_up_model_is_not_saved(client, outsider, key_check):
+    key_check.payload = {"data": [{"id": "my-model"}, {"id": "other-model"}]}
+    body = _refusal(_put_key(client, outsider, model="test"), 400, "model_unknown")
+    assert '"test"' in body["error"]
+    assert LLMCredential.query.count() == 0
+
+
+def test_a_model_is_matched_exactly(client, outsider, key_check):
+    # A free variant is a different model, and so is a different case.
+    key_check.payload = {"data": [{"id": "my-model:free"}, {"id": "My-Model"}]}
+    _refusal(_put_key(client, outsider), 400, "model_unknown")
+    assert LLMCredential.query.count() == 0
+
+
+def test_a_provider_listing_no_chat_models_saves_the_model_unchecked(client, outsider, key_check):
+    key_check.payload = {"data": [{"id": "text-embedding-3-small"}]}
+    resp = _put_key(client, outsider, model="my-model")
+    assert resp.status_code == 200
+    assert LLMCredential.query.one().model == "my-model"
+
+
+def test_a_good_key_with_a_listed_model_is_saved(client, outsider, key_check):
+    key_check.payload = {"data": [{"id": "my-model"}]}
+    resp = _put_key(client, outsider, model="  my-model  ")
+    assert resp.status_code == 200
+    assert resp.get_json() == {"base_url": "https://api.example.org/v1", "model": "my-model"}
+    assert LLMCredential.query.one().model == "my-model"
+    assert key_check.calls[0]["headers"]["Authorization"] == f"Bearer {SECRET}"
+
+
+@pytest.mark.parametrize(
+    "status, code",
+    [(404, "listing_unsupported"), (503, "provider_unreachable"), (429, "provider_unreachable")],
+)
+def test_a_provider_that_cant_be_asked_still_saves_the_key(client, outsider, key_check, status, code):
+    key_check.status = status
+    assert _put_key(client, outsider, model="anything").status_code == 200
+    assert LLMCredential.query.one().model == "anything"
+
+
+def test_a_provider_that_cant_be_reached_still_saves_the_key(client, outsider, key_check):
+    key_check.error = OSError("unreachable")
+    assert _put_key(client, outsider).status_code == 200
+    assert LLMCredential.query.count() == 1
+
+
+def test_the_key_check_never_logs_the_key_or_the_answer(client, outsider, key_check, caplog):
+    key_check.payload = {"data": [{"id": "listed-secret-model"}]}
+    with caplog.at_level(logging.DEBUG):
+        _put_key(client, outsider)
+        key_check.status = 401
+        _put_key(client, outsider)
+    assert SECRET not in caplog.text
+    assert "listed-secret-model" not in caplog.text
+
+
+def test_a_key_with_characters_no_header_can_carry_is_refused(client, outsider, key_check):
+    _refusal(_put_key(client, outsider, api_key="sk two words"), 400, "invalid_request")
+    assert key_check.calls == []
+    assert LLMCredential.query.count() == 0
+
+
+def test_a_base_url_with_a_query_is_refused_before_the_provider_is_asked(client, outsider, key_check):
+    _refusal(_put_key(client, outsider, base_url="https://api.example.org/v1?x=1"), 400, "base_url_refused")
+    assert key_check.calls == []
+
+
+def test_a_malformed_ipv6_base_url_is_refused_not_a_500(client, outsider, key_check):
+    _refusal(_put_key(client, outsider, base_url="https://[::1/v1"), 400, "base_url_refused")
+    assert key_check.calls == []
+    assert LLMCredential.query.count() == 0
+
+
+def test_a_key_with_a_lone_surrogate_is_refused_not_a_500(client, outsider, key_check):
+    # "\\ud800" in JSON decodes to a lone surrogate, which can't be encrypted or sent.
+    resp = client.put(
+        "/api/llm/key",
+        data='{"api_key": "\\ud800", "base_url": "https://api.example.org/v1", "model": "my-model"}',
+        content_type="application/json",
+        headers=outsider,
+    )
+    assert resp.status_code == 400
+    assert resp.get_json()["code"] == "invalid_request"
+    assert key_check.calls == []
+    assert LLMCredential.query.count() == 0
+
+
+def test_a_key_replaced_while_the_model_is_checked_keeps_its_model(client, app, outsider, monkeypatch):
+    """A PUT from another tab that lands during the provider check isn't given the model."""
+    _save_key(client, outsider)
+
+    def replaced_meanwhile(base_url, api_key, model):
+        row = LLMCredential.query.filter_by(owner_id=TEST_USER_ID).one()
+        row.encrypted_key = access.encrypt_key("sk-replaced")
+        row.base_url = OTHER
+        row.model = "their-model"
+        db.session.commit()
+
+    monkeypatch.setattr(llm_routes, "_check_with_provider", replaced_meanwhile)
+    body = _refusal(_change_model(client, outsider, {"model": "other-model"}), 409, "key_changed")
+    assert "Choose the model again" in body["error"]
+    db.session.expire_all()
+    row = LLMCredential.query.one()
+    assert (row.base_url, row.model) == (OTHER, "their-model")
+
+
+def test_changing_to_a_model_the_provider_doesnt_list_is_refused(client, outsider, key_check):
+    key_check.payload = {"data": [{"id": "my-model"}]}
+    assert _put_key(client, outsider).status_code == 200
+    key_check.calls.clear()
+
+    _refusal(_change_model(client, outsider, {"model": "test"}), 400, "model_unknown")
+
+    db.session.expire_all()
+    assert LLMCredential.query.one().model == "my-model"
+    # The saved key, decrypted on the server, is what asked.
+    assert key_check.calls[0]["headers"]["Authorization"] == f"Bearer {SECRET}"
+
+
+def test_changing_to_a_listed_model_is_saved(client, outsider, key_check):
+    key_check.payload = {"data": [{"id": "my-model"}, {"id": "other-model"}]}
+    assert _put_key(client, outsider).status_code == 200
+    resp = _change_model(client, outsider, {"model": "other-model"})
+    assert resp.status_code == 200
+    assert LLMCredential.query.one().model == "other-model"
+
+
+def test_changing_the_model_of_a_key_the_provider_now_rejects_is_refused(client, outsider, key_check):
+    key_check.payload = {"data": [{"id": "my-model"}, {"id": "other-model"}]}
+    assert _put_key(client, outsider).status_code == 200
+    key_check.status = 401
+    _refusal(_change_model(client, outsider, {"model": "other-model"}), 400, "key_rejected")
+    db.session.expire_all()
+    assert LLMCredential.query.one().model == "my-model"
+
+
+def test_changing_the_model_of_an_unlisting_provider_still_saves(client, outsider, key_check):
+    key_check.status = 404
+    assert _put_key(client, outsider).status_code == 200
+    assert _change_model(client, outsider, {"model": "other-model"}).status_code == 200
+    assert LLMCredential.query.one().model == "other-model"
+
+
+def test_a_bad_body_is_refused_before_the_provider_is_asked(client, outsider, key_check):
+    key_check.payload = {"data": [{"id": "my-model"}]}
+    assert _put_key(client, outsider).status_code == 200
+    key_check.calls.clear()
+    _refusal(_change_model(client, outsider, {"model": ""}), 400, "invalid_request")
+    assert key_check.calls == []
+
+
+# A queued job sends only where its consent was given (BAIGLE #233)
+
+OTHER = "https://other.example.net/v1"
+
+
+def _byok_job(client, app, headers):
+    """A job queued with an own key for api.example.org, acknowledged; one item
+    labelled by hand and one suggestion made before it runs."""
+    dataset_id, task_ids = _dataset(app)
+    _save_key(client, headers)
+    _ack(client, dataset_id, headers, "api.example.org")
+    with app.app_context():
+        task = db.session.get(AnnotationTask, task_ids[0])
+        task.status, task.annotation_label = "annotated", "obligation"
+        db.session.add(
+            LLMSuggestion(task_id=task_ids[1], model="my-model", prompt_version=0, label="permission")
+        )
+        db.session.commit()
+    job_id = _start_job(client, dataset_id, headers)
+    return dataset_id, task_ids, job_id
+
+
+def _run(fake_redis, edit=None):
+    message = json.loads(fake_redis.rpop("llm_queue"))
+    if edit:
+        edit(message)
+    process_llm_annotation_task(message, fake_redis)
+
+
+def _kept(task_ids):
+    db.session.expire_all()
+    assert db.session.get(AnnotationTask, task_ids[0]).annotation_label == "obligation"
+    assert LLMSuggestion.query.filter_by(task_id=task_ids[1]).count() == 1
+
+
+def test_start_records_the_destination_it_checked(client, app, outsider, fake_redis):
+    _byok_job(client, app, outsider)
+    assert json.loads(fake_redis.lindex("llm_queue", 0))["destination"] == "api.example.org"
+
+
+def test_a_key_swapped_to_another_provider_while_queued_sends_nothing(
+    client, app, outsider, fake_redis, provider
+):
+    _, task_ids, job_id = _byok_job(client, app, outsider)
+    assert _save_key(client, outsider, OTHER).status_code == 200
+
+    _run(fake_redis)
+
+    body = client.get(f"/api/llm/jobs/{job_id}", headers=outsider).get_json()
+    assert body["status"] == "failed"
+    assert body["code"] == "destination_changed"
+    assert body["destination"] == "other.example.net"
+    assert "other.example.net" in body["error"] and "changed" in body["error"]
+    assert provider.calls == []
+    assert LLMSuggestion.query.count() == 1
+    _kept(task_ids)
+    # The owner may start another job.
+    assert fake_redis.get(llm_active_job_key(TEST_USER_ID)) is None
+
+
+def test_a_swap_back_to_an_acknowledged_provider_still_needs_the_recorded_one(
+    client, app, outsider, fake_redis, provider
+):
+    # other.example.net is acknowledged too, but this job's consent was for api.example.org.
+    dataset_id, _, job_id = _byok_job(client, app, outsider)
+    _save_key(client, outsider, OTHER)
+    _ack(client, dataset_id, outsider, "other.example.net")
+
+    _run(fake_redis)
+
+    assert client.get(f"/api/llm/jobs/{job_id}", headers=outsider).get_json()["code"] == "destination_changed"
+    assert provider.calls == []
+
+
+def test_a_new_key_for_the_same_provider_still_runs(client, app, outsider, fake_redis, provider):
+    _, _, job_id = _byok_job(client, app, outsider)
+    client.put(
+        "/api/llm/key",
+        json={"api_key": "sk-another", "base_url": "https://api.example.org/v1", "model": "my-model"},
+        headers=outsider,
+    )
+
+    _run(fake_redis)
+
+    assert client.get(f"/api/llm/jobs/{job_id}", headers=outsider).get_json()["status"] == "completed"
+    assert provider.calls and provider.calls[0]["headers"]["Authorization"] == "Bearer sk-another"
+
+
+def _without_destination(message):
+    del message["destination"]
+
+
+def test_a_message_from_before_destinations_is_refused(client, app, outsider, fake_redis, provider):
+    # It can't show which provider Start approved, so an acknowledgement isn't enough.
+    _, task_ids, job_id = _byok_job(client, app, outsider)
+
+    _run(fake_redis, _without_destination)
+
+    body = client.get(f"/api/llm/jobs/{job_id}", headers=outsider).get_json()
+    assert (body["status"], body["code"], body["destination"]) == (
+        "failed",
+        "destination_changed",
+        "api.example.org",
+    )
+    # Nothing is known to have changed, so the message doesn't say it did.
+    assert body["error"] == llm_suggest.NOT_CONFIRMED.format(destination="api.example.org")
+    assert "changed" not in body["error"]
+    assert provider.calls == []
+    _kept(task_ids)
+
+
+def test_a_message_from_before_destinations_names_where_the_key_now_points(
+    client, app, outsider, fake_redis, provider
+):
+    _, _, job_id = _byok_job(client, app, outsider)
+    _save_key(client, outsider, OTHER)
+
+    _run(fake_redis, _without_destination)
+
+    body = client.get(f"/api/llm/jobs/{job_id}", headers=outsider).get_json()
+    assert (body["code"], body["destination"]) == ("destination_changed", "other.example.net")
+    assert provider.calls == []
+
+
+def test_a_shared_key_moved_to_another_provider_while_queued_sends_nothing(
+    client, app, gated, fake_redis, provider
+):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    job_id = _start_job(client, dataset_id, gated)
+    app.config["LLM_SHARED_ENDPOINT"] = {
+        **app.config["LLM_SHARED_ENDPOINT"],
+        "base_url": "https://elsewhere.test/v1",
+        "destination": "elsewhere.test",
+    }
+
+    _run(fake_redis)
+
+    body = client.get(f"/api/llm/jobs/{job_id}", headers=gated).get_json()
+    assert (body["status"], body["code"], body["destination"]) == (
+        "failed",
+        "destination_changed",
+        "elsewhere.test",
+    )
+    assert provider.calls == []
+
+
+def test_start_records_the_host_it_checked(client, app, gated, fake_redis):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    _start_job(client, dataset_id, gated)
+    message = json.loads(fake_redis.lindex("llm_queue", 0))
+    assert (message["destination"], message["host"]) == (DESTINATION, "llm.test")
+
+
+def test_a_shared_endpoint_moved_under_the_same_name_while_queued_sends_nothing(
+    client, app, gated, fake_redis, provider
+):
+    # The shared key's destination names its host, so the same label on another host differs.
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    job_id = _start_job(client, dataset_id, gated)
+    app.config["LLM_SHARED_ENDPOINT"] = {
+        **app.config["LLM_SHARED_ENDPOINT"],
+        "base_url": "https://ELSEWHERE.test/v1",
+    }
+
+    _run(fake_redis)
+
+    moved = f"{DESTINATION} (elsewhere.test)"
+    body = client.get(f"/api/llm/jobs/{job_id}", headers=gated).get_json()
+    assert (body["status"], body["code"], body["destination"]) == (
+        "failed",
+        "destination_changed",
+        moved,
+    )
+    assert body["error"] == llm_suggest.DESTINATION_CHANGED.format(destination=moved)
+    assert provider.calls == []
+
+
+def test_a_host_in_another_case_is_the_same_host(client, app, gated, fake_redis, provider):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    job_id = _start_job(client, dataset_id, gated)
+    app.config["LLM_SHARED_ENDPOINT"] = {
+        **app.config["LLM_SHARED_ENDPOINT"],
+        "base_url": "https://LLM.Test/v1",
+    }
+
+    _run(fake_redis)
+
+    assert client.get(f"/api/llm/jobs/{job_id}", headers=gated).get_json()["status"] == "completed"
+
+
+def _move_shared(app, base_url, label=None):
+    endpoint = {**app.config["LLM_SHARED_ENDPOINT"], "base_url": base_url}
+    if label is not None:
+        endpoint["destination"] = label
+    app.config["LLM_SHARED_ENDPOINT"] = endpoint
+
+
+@pytest.mark.parametrize(
+    "label, base_url, destination",
+    [
+        ("OpenRouter", "https://openrouter.ai/api/v1", "OpenRouter (openrouter.ai)"),
+        ("Campus LLM", "https://llm.test:8443/v1", "Campus LLM (llm.test:8443)"),
+        ("llm.test", "https://LLM.test/v1", "llm.test"),
+        ("LLM.Test", "https://llm.test/v1", "llm.test"),
+        ("  ", "https://llm.test/v1", "llm.test"),
+    ],
+)
+def test_the_shared_destination_names_its_host(client, app, gated, label, base_url, destination):
+    # Consent is kept per destination, so it must change when the host does (BAIGLE #262).
+    _move_shared(app, base_url, label)
+    assert client.get("/api/llm/status", headers=gated).get_json()["destination"] == destination
+
+
+def test_a_shared_endpoint_moved_to_another_host_needs_consent_again(
+    client, app, gated, fake_redis, provider
+):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    _move_shared(app, "https://elsewhere.test/v1")
+
+    url = f"/api/llm/status?dataset_id={dataset_id}"
+    body = client.get(url, headers=gated).get_json()
+    assert (body["destination"], body["acknowledged"]) == ("llm.test (elsewhere.test)", False)
+    resp = client.post(
+        f"/api/llm/datasets/{dataset_id}/annotate", json={"confirm_estimate": True}, headers=gated
+    )
+    assert resp.status_code == 409
+    assert resp.get_json()["code"] == "acknowledgement_required"
+    assert fake_redis.llen("llm_queue") == 0
+    assert provider.calls == []
+
+
+def test_a_shared_endpoint_moved_to_another_port_needs_consent_again(client, app, gated):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    _move_shared(app, "https://llm.test:8443/v1")
+    url = f"/api/llm/status?dataset_id={dataset_id}"
+    assert client.get(url, headers=gated).get_json()["acknowledged"] is False
+
+
+def test_a_shared_endpoint_moved_on_the_same_host_keeps_consent(client, app, gated):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    _move_shared(app, "https://llm.test/api/v2")
+    url = f"/api/llm/status?dataset_id={dataset_id}"
+    assert client.get(url, headers=gated).get_json()["acknowledged"] is True
+
+
+def test_a_shared_endpoint_moved_to_another_port_while_queued_sends_nothing(
+    client, app, gated, fake_redis, provider
+):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    job_id = _start_job(client, dataset_id, gated)
+    _move_shared(app, "https://llm.test:8443/v1")
+
+    _run(fake_redis)
+
+    body = client.get(f"/api/llm/jobs/{job_id}", headers=gated).get_json()
+    assert (body["status"], body["code"]) == ("failed", "destination_changed")
+    assert provider.calls == []
+
+
+@pytest.mark.parametrize(
+    "base_url, host",
+    [
+        ("https://LLM.Test/v1", "llm.test"),
+        ("https://llm.test:8443/v1", "llm.test:8443"),
+        ("https://Api.Example.org:443/v1", "api.example.org"),
+        ("http://llm.test:80/v1", "http://llm.test"),
+        ("http://llm.test:443/v1", "http://llm.test:443"),
+        ("https://llm.test:80/v1", "llm.test:80"),
+        ("https://[2001:DB8::1]:443/v1", "[2001:db8::1]"),
+        ("https://[2001:db8::1:443]/v1", "[2001:db8::1:443]"),
+        ("https://llm.test:x/v1", ""),
+        ("https://[::1/v1", ""),
+        ("not a url", ""),
+    ],
+)
+def test_a_credential_host_includes_its_port(base_url, host):
+    credential = access.Credential(
+        mode="byok", base_url=base_url, api_key="k", model="m", destination="d"
+    )
+    assert credential.host == host
+
+
+def test_ipv6_hosts_that_differ_only_by_brackets_are_different_endpoints():
+    # Without brackets both would read "2001:db8::1:443" (BAIGLE #233).
+    assert access.url_host("https://[2001:db8::1]:8443/v1") != access.url_host(
+        "https://[2001:db8::1:8443]/v1"
+    )
+
+
+def test_a_shared_endpoint_moved_from_https_to_http_needs_consent_again(client, app, gated):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    _move_shared(app, "http://llm.test/v1")
+    body = client.get(f"/api/llm/status?dataset_id={dataset_id}", headers=gated).get_json()
+    assert (body["destination"], body["acknowledged"]) == ("llm.test (http://llm.test)", False)
+
+
+def test_a_shared_endpoint_on_its_default_port_keeps_consent(client, app, gated):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    _move_shared(app, "https://llm.test:443/v1")
+    url = f"/api/llm/status?dataset_id={dataset_id}"
+    assert client.get(url, headers=gated).get_json()["acknowledged"] is True
+
+
+@pytest.mark.parametrize("base_url", ["https:///v1", "https://llm.test:x/v1", "https://[::1/v1"])
+def test_a_shared_endpoint_naming_no_usable_host_is_not_configured(client, app, gated, base_url):
+    _move_shared(app, base_url)
+    body = client.get("/api/llm/status", headers=gated).get_json()
+    assert (body["mode"], body["shared_key_configured"]) == ("none", False)
+
+
+def test_a_shared_endpoint_whose_host_is_too_long_is_not_configured(client, app, gated):
+    _move_shared(app, f"https://{'a' * 60}.{'b' * 60}.{'c' * 60}.{'d' * 60}.{'e' * 60}.test/v1")
+    assert client.get("/api/llm/status", headers=gated).get_json()["shared_key_configured"] is False
+
+
+def test_an_empty_shared_label_still_offers_the_shared_key(client, app, gated):
+    _move_shared(app, "https://llm.test/v1", "")
+    body = client.get("/api/llm/status", headers=gated).get_json()
+    assert (body["mode"], body["destination"]) == ("shared", "llm.test")
+
+
+def test_a_shared_endpoint_without_a_label_still_offers_the_shared_key(client, app, gated):
+    app.config["LLM_SHARED_ENDPOINT"] = {
+        "base_url": "https://llm.test/v1",
+        "api_key": "shared-key",
+        "model": "shared-model",
+    }
+    body = client.get("/api/llm/status", headers=gated).get_json()
+    assert (body["mode"], body["destination"]) == ("shared", "llm.test")
+
+
+def test_an_empty_shared_label_from_the_environment_still_offers_the_shared_key(
+    app, monkeypatch
+):
+    del app.config["LLM_SHARED_ENDPOINT"]
+    for name, value in {
+        "LLM_SHARED_BASE_URL": "https://llm.test/v1",
+        "LLM_SHARED_API_KEY": "shared-key",
+        "LLM_SHARED_MODEL": "shared-model",
+        "LLM_SHARED_DESTINATION": "",
+    }.items():
+        monkeypatch.setenv(name, value)
+    with app.app_context():
+        assert access._shared_credential().destination == "llm.test"
+
+
+def test_an_own_key_moved_to_another_port_needs_consent_again(client, app, outsider, fake_redis):
+    dataset_id, _ = _dataset(app)
+    _save_key(client, outsider)
+    _ack(client, dataset_id, outsider, "api.example.org")
+    _save_key(client, outsider, "https://api.example.org:8443/v1")
+
+    body = client.get(f"/api/llm/status?dataset_id={dataset_id}", headers=outsider).get_json()
+    assert (body["destination"], body["acknowledged"]) == ("api.example.org:8443", False)
+    resp = client.post(
+        f"/api/llm/datasets/{dataset_id}/annotate", json={"confirm_estimate": True}, headers=outsider
+    )
+    assert resp.status_code == 409
+    assert resp.get_json()["code"] == "acknowledgement_required"
+    assert fake_redis.llen("llm_queue") == 0
+
+
+def test_an_own_key_on_its_default_port_keeps_an_existing_acknowledgement(client, app, outsider):
+    # Acknowledgements saved as the bare hostname keep matching (BAIGLE #233).
+    dataset_id, _ = _dataset(app)
+    _save_key(client, outsider)
+    _ack(client, dataset_id, outsider, "api.example.org")
+    _save_key(client, outsider, "https://API.example.org:443/v2")
+    body = client.get(f"/api/llm/status?dataset_id={dataset_id}", headers=outsider).get_json()
+    assert (body["destination"], body["acknowledged"]) == ("api.example.org", True)
+
+
+def test_an_own_key_moved_to_another_port_while_queued_sends_nothing(
+    client, app, outsider, fake_redis, provider
+):
+    _, task_ids, job_id = _byok_job(client, app, outsider)
+    _save_key(client, outsider, "https://api.example.org:8443/v1")
+
+    _run(fake_redis)
+
+    body = client.get(f"/api/llm/jobs/{job_id}", headers=outsider).get_json()
+    assert (body["status"], body["code"], body["destination"]) == (
+        "failed",
+        "destination_changed",
+        "api.example.org:8443",
+    )
+    assert body["error"] == llm_suggest.DESTINATION_CHANGED.format(
+        destination="api.example.org:8443"
+    )
+    assert provider.calls == []
+    _kept(task_ids)
+
+
+def test_an_own_key_whose_endpoint_is_too_long_is_refused(client, outsider):
+    long_host = f"{'a' * 60}.{'b' * 60}.{'c' * 60}.{'d' * 60}.example.org"
+    resp = _save_key(client, outsider, f"https://{long_host}:8443/v1")
+    assert resp.status_code == 400
+    assert resp.get_json()["code"] == "base_url_refused"
+
+
+def test_a_credential_without_a_host_is_not_confirmed(app, monkeypatch):
+    monkeypatch.setattr(llm_suggest, "acknowledgement", lambda *args: object())
+    monkeypatch.setattr(llm_suggest, "acknowledgement_scope", lambda dataset: PROJECT)
+    credential = access.Credential(
+        mode="byok", base_url="https:///v1", api_key="k", model="m", destination="d"
+    )
+    task_info = {"destination": "d", "host": ""}
+    assert llm_suggest._consent(credential, TEST_USER_ID, None, task_info) == "unconfirmed"
+
+
+def _without_host(message):
+    del message["host"]
+
+
+def test_a_message_with_a_destination_but_no_host_is_refused(client, app, gated, fake_redis, provider):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    job_id = _start_job(client, dataset_id, gated)
+
+    _run(fake_redis, _without_host)
+
+    body = client.get(f"/api/llm/jobs/{job_id}", headers=gated).get_json()
+    assert (body["status"], body["code"]) == ("failed", "destination_changed")
+    assert body["error"] == llm_suggest.NOT_CONFIRMED.format(destination=DESTINATION)
+    assert provider.calls == []
+
+
+def test_an_acknowledgement_withdrawn_while_queued_is_not_called_a_change(
+    client, app, outsider, fake_redis, provider
+):
+    _, task_ids, job_id = _byok_job(client, app, outsider)
+    with app.app_context():
+        LLMAcknowledgement.query.delete()
+        db.session.commit()
+
+    _run(fake_redis)
+
+    body = client.get(f"/api/llm/jobs/{job_id}", headers=outsider).get_json()
+    assert (body["status"], body["code"], body["destination"]) == (
+        "failed",
+        "destination_changed",
+        "api.example.org",
+    )
+    assert body["error"] == (
+        "BAIGLE couldn't confirm that this project's text may be sent to api.example.org. "
+        "Confirm it, then start the job again."
+    )
+    assert provider.calls == []
+    _kept(task_ids)
+
+
+# PUT screens the model as PATCH does
+
+
+@pytest.mark.parametrize("model", ["my\\u0000model", "m\\ud800"])
+def test_put_refuses_a_model_no_database_can_store(client, outsider, key_check, model):
+    key_check.payload = {"data": [{"id": "my-model"}]}
+    body = (
+        '{"api_key": "%s", "base_url": "https://api.example.org/v1", "model": "%s"}'
+        % (SECRET, model)
+    )
+    resp = client.put("/api/llm/key", data=body, content_type="application/json", headers=outsider)
+    _refusal(resp, 400, "invalid_request")
+    assert key_check.calls == []
+    assert LLMCredential.query.count() == 0
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"model": ""}, {"model": "   "}, {"api_key": None}, {"model": "m" * 256}, {"base_url": "https://a.org/" + "x" * 500}],
+)
+def test_put_names_a_bad_field_invalid_request(client, outsider, fields):
+    body = {"api_key": SECRET, "base_url": "https://api.example.org/v1", "model": "my-model", **fields}
+    _refusal(client.put("/api/llm/key", json=body, headers=outsider), 400, "invalid_request")
+    assert LLMCredential.query.count() == 0

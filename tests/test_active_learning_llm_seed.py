@@ -11,8 +11,14 @@ import pytest
 from cryptography.fernet import Fernet
 
 from legal_ml_core import AnnotationTask, LLMSuggestion, db
-from legal_ml_core.llm import client as llm_client
-from legal_ml_core.llm.suggest import process_llm_annotation_task
+from legal_ml_core.llm import access, client as llm_client
+from legal_ml_core.llm.suggest import (
+    SEED_DESTINATION_CHANGED,
+    SEED_NOT_CONFIRMED,
+    process_llm_annotation_task,
+)
+from legal_ml_core.models import LLMAcknowledgement
+from legal_ml_core.routes import llm as llm_routes
 from tests.active_learning_helpers import label_next, link_dataset, start, state
 from tests.conftest import TEST_USER_ID
 
@@ -76,8 +82,10 @@ def dataset_id(app, tmp_path):
 
 
 def _ack(client, headers, dataset_id):
+    # Like the panel, confirm the destination /status shows.
+    destination = client.get("/api/llm/status", headers=headers).get_json()["destination"]
     resp = client.post(
-        f"/api/llm/datasets/{dataset_id}/acknowledgement", json={"destination": DESTINATION}, headers=headers
+        f"/api/llm/datasets/{dataset_id}/acknowledgement", json={"destination": destination}, headers=headers
     )
     assert resp.status_code == 200, resp.get_json()
 
@@ -393,3 +401,162 @@ def test_an_llm_seed_on_a_paid_model_keeps_the_allowance(
 
     assert _start_llm_seed(client, headers, dataset_id).status_code == 201
     assert forgotten == []
+
+
+# A queued seed sends only where its consent was given (BAIGLE #233)
+
+
+def test_an_llm_seed_records_the_destination_it_checked(client, headers, dataset_id, fake_redis):
+    _ack(client, headers, dataset_id)
+    assert _start_llm_seed(client, headers, dataset_id).status_code == 201
+    [job] = _queued(fake_redis)
+    assert job["destination"] == DESTINATION
+
+
+def test_a_seed_whose_provider_changed_while_queued_sends_nothing(
+    client, app, headers, dataset_id, fake_redis, provider
+):
+    _ack(client, headers, dataset_id)
+    assert _start_llm_seed(client, headers, dataset_id).status_code == 201
+    labelled = label_next(client, headers, dataset_id, lambda text: "obligation", 1)
+    app.config["LLM_SHARED_ENDPOINT"] = {
+        **app.config["LLM_SHARED_ENDPOINT"],
+        "base_url": "https://elsewhere.test/v1",
+        "destination": "elsewhere.test",
+    }
+
+    _run_seed_job(fake_redis)
+
+    seed = state(client, headers, dataset_id)["seed"]
+    assert (seed["status"], seed["code"], seed["destination"]) == (
+        "failed",
+        "destination_changed",
+        "elsewhere.test",
+    )
+    assert "elsewhere.test" in seed["error"] and "changed" in seed["error"]
+    assert provider.calls == []
+    assert LLMSuggestion.query.count() == 0
+    # The label made before stays, and the loop goes on in the random order.
+    [task] = labelled
+    db.session.expire_all()
+    assert db.session.get(AnnotationTask, task["id"]).annotation_label == "obligation"
+    assert len(_first_batch(client, headers, dataset_id, set())) == 6
+
+
+def test_a_seed_from_before_destinations_is_refused(client, headers, dataset_id, fake_redis, provider):
+    # Acknowledged, but the message can't show which provider Start approved.
+    _ack(client, headers, dataset_id)
+    assert _start_llm_seed(client, headers, dataset_id).status_code == 201
+    [raw] = fake_redis.lrange("llm_queue", 0, -1)
+    fake_redis.delete("llm_queue")
+    message = json.loads(raw)
+    del message["destination"]
+
+    process_llm_annotation_task(message, fake_redis)
+
+    seed = state(client, headers, dataset_id)["seed"]
+    assert (seed["status"], seed["code"], seed["destination"]) == ("failed", "destination_changed", DESTINATION)
+    # Nothing is known to have changed, so the message doesn't say it did.
+    assert seed["error"] == SEED_NOT_CONFIRMED.format(destination=DESTINATION)
+    assert "changed" not in seed["error"]
+    assert provider.calls == []
+
+
+def test_a_refused_seed_doesnt_ask_to_start_again(client, app, headers, dataset_id, fake_redis, provider):
+    # Active learning is already running, so Start can't be pressed again; the
+    # panel adds that the first batch stays in random order.
+    _ack(client, headers, dataset_id)
+    assert _start_llm_seed(client, headers, dataset_id).status_code == 201
+    app.config["LLM_SHARED_ENDPOINT"] = {
+        **app.config["LLM_SHARED_ENDPOINT"],
+        "base_url": "https://elsewhere.test/v1",
+        "destination": "elsewhere.test",
+    }
+
+    _run_seed_job(fake_redis)
+
+    error = state(client, headers, dataset_id)["seed"]["error"]
+    assert error == SEED_DESTINATION_CHANGED.format(destination="elsewhere.test")
+    assert "start" not in error.lower()
+    assert "random order" not in error
+
+
+def test_a_seed_whose_own_key_moved_to_another_host_sends_nothing(
+    client, app, headers, dataset_id, fake_redis, provider, monkeypatch
+):
+    monkeypatch.setattr(access, "_is_public", lambda host: True)
+    monkeypatch.setattr(llm_routes, "_check_with_provider", lambda *args: None)
+
+    def save_key(base_url):
+        resp = client.put(
+            "/api/llm/key", json={"api_key": "sk-own", "base_url": base_url, "model": "my-model"}, headers=headers
+        )
+        assert resp.status_code == 200, resp.get_json()
+
+    save_key("https://api.example.org/v1")
+    resp = client.post(
+        f"/api/llm/datasets/{dataset_id}/acknowledgement", json={"destination": "api.example.org"}, headers=headers
+    )
+    assert resp.status_code == 200, resp.get_json()
+    assert _start_llm_seed(client, headers, dataset_id).status_code == 201
+    [job] = _queued(fake_redis)
+    assert (job["mode"], job["destination"]) == ("byok", "api.example.org")
+    save_key("https://other.example.net/v1")
+
+    _run_seed_job(fake_redis)
+
+    seed = state(client, headers, dataset_id)["seed"]
+    assert (seed["status"], seed["code"], seed["destination"]) == (
+        "failed",
+        "destination_changed",
+        "other.example.net",
+    )
+    assert provider.calls == []
+    assert LLMSuggestion.query.count() == 0
+
+
+def test_an_llm_seed_records_the_host_it_checked(client, headers, dataset_id, fake_redis):
+    _ack(client, headers, dataset_id)
+    assert _start_llm_seed(client, headers, dataset_id).status_code == 201
+    [job] = _queued(fake_redis)
+    assert job["host"] == "llm.test"
+
+
+def test_a_seed_whose_shared_endpoint_moved_under_the_same_name_sends_nothing(
+    client, app, headers, dataset_id, fake_redis, provider
+):
+    # The shared key's destination names its host, so the same label on another host differs.
+    _ack(client, headers, dataset_id)
+    assert _start_llm_seed(client, headers, dataset_id).status_code == 201
+    app.config["LLM_SHARED_ENDPOINT"] = {
+        **app.config["LLM_SHARED_ENDPOINT"],
+        "base_url": "https://elsewhere.test/v1",
+    }
+
+    _run_seed_job(fake_redis)
+
+    moved = f"{DESTINATION} (elsewhere.test)"
+    seed = state(client, headers, dataset_id)["seed"]
+    assert (seed["status"], seed["code"], seed["destination"]) == ("failed", "destination_changed", moved)
+    assert seed["error"] == SEED_DESTINATION_CHANGED.format(destination=moved)
+    assert provider.calls == []
+    assert LLMSuggestion.query.count() == 0
+
+
+def test_a_seed_whose_acknowledgement_was_withdrawn_is_not_called_a_change(
+    client, app, headers, dataset_id, fake_redis, provider
+):
+    _ack(client, headers, dataset_id)
+    assert _start_llm_seed(client, headers, dataset_id).status_code == 201
+    LLMAcknowledgement.query.delete()
+    db.session.commit()
+
+    _run_seed_job(fake_redis)
+
+    seed = state(client, headers, dataset_id)["seed"]
+    assert (seed["status"], seed["code"], seed["destination"]) == ("failed", "destination_changed", DESTINATION)
+    assert seed["error"] == (
+        f"BAIGLE couldn't confirm that this project's text may be sent to {DESTINATION}, so "
+        "nothing was sent. Confirm it before using AI suggestions again."
+    )
+    assert provider.calls == []

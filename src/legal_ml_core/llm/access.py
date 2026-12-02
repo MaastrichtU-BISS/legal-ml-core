@@ -33,6 +33,12 @@ class Credential:
     destination: str
     extra_body: dict = field(default_factory=dict)
 
+    @property
+    def host(self):
+        """The endpoint the key sends to (``url_host``), or ``""`` when it
+        names no host."""
+        return url_host(self.base_url)
+
     def client(self):
         return OpenAICompatibleClient(
             self.base_url, self.api_key, self.model, self.extra_body
@@ -78,6 +84,8 @@ def validate_byok_url(base_url):
     host = parsed.hostname
     if parsed.scheme != "https" or not host or parsed.username or parsed.password:
         raise CredentialError("The base URL must be a plain https URL.")
+    if not usable_host(base_url):
+        raise CredentialError("The base URL's host and port are too long.")
 
     allowed = setting("LLM_BYOK_ALLOWED_HOSTS")
     if allowed:
@@ -104,6 +112,58 @@ def shared_key_allowed(claims):
         return False
 
 
+_DEFAULT_PORTS = {"https": 443, "http": 80}
+
+
+def url_host(base_url):
+    """The endpoint a URL sends to, as consent is kept for it (BAIGLE #233).
+
+    The lower-cased host, an IPv6 address in brackets, with ``:port`` only when
+    the URL names a port that isn't its scheme's default, and an ``http://``
+    prefix (the scheme's own) when the scheme isn't https. So ``https://api.openai.com/v1`` is
+    ``api.openai.com``, as own-key acknowledgements have always been saved.
+    ``""`` when the URL names no host, can't be parsed, or has a bad port.
+    """
+    try:
+        parsed = urlparse(base_url or "")
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    if ":" in host:
+        host = f"[{host}]"
+    scheme = parsed.scheme.lower()
+    if port is not None and port != _DEFAULT_PORTS.get(scheme):
+        host = f"{host}:{port}"
+    return host if scheme == "https" else f"{scheme or 'http'}://{host}"
+
+
+# LLMAcknowledgement.destination's length.
+_DESTINATION_MAX = 255
+
+
+def usable_host(base_url):
+    """``url_host``, or ``""`` when it names no host or wouldn't fit the
+    destination it is consented to as."""
+    host = url_host(base_url)
+    return host if len(host) <= _DESTINATION_MAX else ""
+
+
+def shared_destination(label, base_url):
+    """What a project consents to for the shared key: the operator's label and
+    the host it sends to, so moving the endpoint to another host or port under
+    the same label asks again (BAIGLE #262). Just the host when the label is
+    empty, already names it, or wouldn't fit beside it."""
+    host = url_host(base_url)
+    label = (label or "").strip()
+    if not label or label.lower() == host:
+        return host
+    named = f"{label} ({host})"
+    return host if len(named) > _DESTINATION_MAX else named
+
+
 def _shared_credential():
     endpoint = shared_endpoint()
     if endpoint is None:
@@ -113,7 +173,7 @@ def _shared_credential():
         base_url=endpoint["base_url"],
         api_key=endpoint.get("api_key"),
         model=endpoint["model"],
-        destination=endpoint["destination"],
+        destination=shared_destination(endpoint.get("destination"), endpoint["base_url"]),
         extra_body=endpoint.get("extra_body") or {},
     )
 
@@ -127,7 +187,7 @@ def _byok_credential(owner_id):
         base_url=row.base_url,
         api_key=decrypt_key(row.encrypted_key),
         model=row.model,
-        destination=urlparse(row.base_url).hostname,
+        destination=url_host(row.base_url),
     )
 
 
@@ -181,6 +241,11 @@ def credential_for_mode(owner_id, mode):
     if mode == "shared":
         return _shared_credential()
     return _checked(_byok_credential(owner_id))
+
+
+def acknowledgement_scope(dataset):
+    """What an acknowledgement covers: the dataset's project, else the dataset."""
+    return str(dataset.project_id or dataset.id)
 
 
 def acknowledgement(owner_id, scope_id, destination):

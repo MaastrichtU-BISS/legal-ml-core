@@ -31,7 +31,7 @@ Liveness keys (Redis strings with a TTL, written by the worker; see liveness.py)
 """
 import json
 import time
-from typing import Any, List, Optional, TypedDict
+from typing import Any, List, NotRequired, Optional, TypedDict
 
 from redis import exceptions as redis_exceptions
 
@@ -317,6 +317,14 @@ class LLMAnnotationTaskPayload(TypedDict):
     owner_id: str
     mode: str  # "shared" | "byok"
     task_ids: List[str]
+    # The destination Start checked the acknowledgement for; a message without
+    # it, queued before it was recorded, is refused (BAIGLE #233).
+    destination: NotRequired[str]
+    # The endpoint it sent to then (``llm.access.url_host``: lower-cased host,
+    # IPv6 in brackets, ``:port`` only when not the scheme's default, and
+    # ``http://`` when not https). A moved endpoint changes both this and the
+    # destination, which names it. Refused without it, too.
+    host: NotRequired[str]
 
 
 class LLMJobStatus(TypedDict, total=False):
@@ -331,6 +339,8 @@ class LLMJobStatus(TypedDict, total=False):
     waiting_seconds: Optional[int]  # set while waiting out a provider's per-minute limit
     retry_after: Optional[int]  # provider_limited: seconds until it may work again, if known
     daily: bool  # provider_limited: the provider's daily allowance is used up
+    code: str  # failed: "destination_changed" when the key now points elsewhere
+    destination: str  # destination_changed: where the key now points
 
 
 class SummarizationTaskPayload(TypedDict):

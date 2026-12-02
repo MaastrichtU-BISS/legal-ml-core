@@ -211,6 +211,9 @@ app.config["LLM_ENCRYPTION_KEY"] = os.environ["LLM_ENCRYPTION_KEY"]  # Fernet ke
 - The worker reads the same settings from the environment: `LLM_SHARED_BASE_URL`,
   `LLM_SHARED_API_KEY`, `LLM_SHARED_MODEL`, `LLM_SHARED_DESTINATION`,
   `LLM_SHARED_EXTRA_BODY` (JSON) and `LLM_ENCRYPTION_KEY`.
+- Users consent to the shared key as `"<destination> (<host>)"`, e.g.
+  `OpenRouter (openrouter.ai)`, so moving its `base_url` to another host or port
+  asks each project again.
 - `USAGE_METER` replaces the default DB counter (`LLM_MONTHLY_TOKEN_CAP`, default
   200000). Pass the same kind to `run_ml_worker(usage_meter=...)`.
 - `LLM_BYOK_ALLOWED_HOSTS` limits where users' keys may go. Unset, any public https
