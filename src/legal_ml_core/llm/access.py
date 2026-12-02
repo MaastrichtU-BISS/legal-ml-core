@@ -173,7 +173,7 @@ def _shared_credential():
         base_url=endpoint["base_url"],
         api_key=endpoint.get("api_key"),
         model=endpoint["model"],
-        destination=shared_destination(endpoint["destination"], endpoint["base_url"]),
+        destination=shared_destination(endpoint.get("destination"), endpoint["base_url"]),
         extra_body=endpoint.get("extra_body") or {},
     )
 

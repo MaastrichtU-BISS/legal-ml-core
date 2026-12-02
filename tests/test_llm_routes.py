@@ -3098,6 +3098,16 @@ def test_an_empty_shared_label_still_offers_the_shared_key(client, app, gated):
     assert (body["mode"], body["destination"]) == ("shared", "llm.test")
 
 
+def test_a_shared_endpoint_without_a_label_still_offers_the_shared_key(client, app, gated):
+    app.config["LLM_SHARED_ENDPOINT"] = {
+        "base_url": "https://llm.test/v1",
+        "api_key": "shared-key",
+        "model": "shared-model",
+    }
+    body = client.get("/api/llm/status", headers=gated).get_json()
+    assert (body["mode"], body["destination"]) == ("shared", "llm.test")
+
+
 def test_an_empty_shared_label_from_the_environment_still_offers_the_shared_key(
     app, monkeypatch
 ):
