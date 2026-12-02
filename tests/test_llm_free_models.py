@@ -24,7 +24,6 @@ from tests.test_llm_routes import (  # noqa: F401 - fixtures used by name
     _scored_dataset,
     _start_job,
     _suggest,
-    _walk_queue,
     gated,
     listing,
     llm_app,
