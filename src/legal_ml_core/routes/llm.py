@@ -264,13 +264,15 @@ def save_key():
         raise ApiError(400, "base_url or model is too long.")
 
     base_url = base_url.strip().rstrip("/")
-    validate_byok_url(base_url)
     api_key = api_key.strip()
     model = model.strip()
-    encrypted = encrypt_key(api_key)
+    # The key's characters and the URL first, so neither can fail the encryption
+    # or reach the provider; then the encryption, so a deployment without an
+    # encryption key fails before the provider is asked.
     if not API_KEY_PATTERN.fullmatch(api_key):
         raise ApiError(400, BAD_KEY, code="invalid_request")
     _check_base_url(base_url)
+    encrypted = encrypt_key(api_key)
     _check_with_provider(base_url, api_key, model)
 
     owner_id = _owner()
@@ -304,25 +306,29 @@ def change_key_model():
     row = LLMCredential.query.filter_by(owner_id=owner_id).first()
     if row is None:
         raise ApiError(404, "There is no saved API key.", code="no_saved_key")
+    ciphertext = row.encrypted_key
     saved_url, saved_key = _saved_key(row)
+    # The provider may take seconds to answer: no read transaction stays open
+    # meanwhile.
+    db.session.commit()
     _check_base_url(saved_url)
     _check_with_provider(saved_url, saved_key, trimmed)
-    # Update by statement: a DELETE in another tab before it means 0 rows,
-    # answered as 404, not a 500. The base URL is read back after the update, in
-    # the same transaction: the update's row lock holds off a concurrent PUT, so
-    # the answer describes the row that changed.
-    changed = LLMCredential.query.filter_by(owner_id=owner_id).update(
-        {"model": trimmed}, synchronize_session=False
-    )
-    base_url = (
-        db.session.query(LLMCredential.base_url).filter_by(owner_id=owner_id).scalar()
-        if changed
-        else None
-    )
+    # Only the key that was checked takes the model: a PUT or DELETE from another
+    # tab in between means 0 rows, answered as 409 or 404, not a 500.
+    changed = LLMCredential.query.filter_by(
+        owner_id=owner_id, encrypted_key=ciphertext, base_url=saved_url
+    ).update({"model": trimmed}, synchronize_session=False)
+    still_saved = changed or LLMCredential.query.filter_by(owner_id=owner_id).count() > 0
     db.session.commit()
-    if not changed or base_url is None:
+    if not changed and still_saved:
+        raise ApiError(
+            409,
+            "Your key changed while the model was being checked. Choose the model again.",
+            code="key_changed",
+        )
+    if not changed:
         raise ApiError(404, "There is no saved API key.", code="no_saved_key")
-    return jsonify({"base_url": base_url, "model": trimmed}), 200
+    return jsonify({"base_url": saved_url, "model": trimmed}), 200
 
 
 def _check_with_provider(base_url, api_key, model):

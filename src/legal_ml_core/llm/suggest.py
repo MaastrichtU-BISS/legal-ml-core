@@ -324,11 +324,12 @@ def process_llm_annotation_task(task_info, redis_client):
             raise CredentialError("The LLM key for this job is no longer available.")
         if not _consented(credential, owner_id, dataset, task_info):
             # Nothing is sent; labels made before stay (BAIGLE #233).
+            refusal = SEED_DESTINATION_CHANGED if task_info.get("seed_batch_size") else DESTINATION_CHANGED
             _set_status(
                 redis_client,
                 job_id,
                 status="failed",
-                error=DESTINATION_CHANGED.format(destination=credential.destination),
+                error=refusal.format(destination=credential.destination),
                 code="destination_changed",
                 destination=credential.destination,
             )
@@ -373,6 +374,13 @@ DESTINATION_CHANGED = (
     "The AI provider changed since this job started. Confirm that this project's "
     "text may be sent to {destination}, then start the job again."
 )
+# A seed's Start can't be pressed again: active learning is already running.
+# The panel adds that the first batch stays in random order.
+SEED_DESTINATION_CHANGED = (
+    "The AI provider changed since the first batch was queued, so nothing was "
+    "sent. Confirm that this project's text may be sent to {destination} before "
+    "using AI suggestions again."
+)
 
 
 def _consented(credential, owner_id, dataset, task_info):
@@ -380,10 +388,9 @@ def _consented(credential, owner_id, dataset, task_info):
 
     Start recorded the destination it checked; a key changed while the job
     waited may point elsewhere. A message queued before ``destination`` was
-    recorded has only the acknowledgement to go by.
+    recorded can't show which provider Start approved, so it is refused.
     """
-    recorded = task_info.get("destination")
-    if recorded is not None and recorded != credential.destination:
+    if task_info.get("destination") != credential.destination:
         return False
     return (
         acknowledgement(owner_id, acknowledgement_scope(dataset), credential.destination)

@@ -1661,10 +1661,13 @@ paths:
         `key_rejected`, and a model id the listing doesn't contain, matched
         exactly, is 400 `model_unknown`; either way nothing is saved or changed.
         A provider that doesn't list its models or can't be reached can't be
-        checked, and the key is saved unchecked. A key with characters no
-        header can carry is 400 `invalid_request`, and a base URL with a query,
-        fragment or bad port is 400 `base_url_refused`, before the provider is
-        asked.
+        checked, and the key is saved unchecked. Before the provider is asked
+        or the key encrypted: a missing or blank field, or a key with
+        characters no header can carry, is 400 `invalid_request`, and a base
+        URL that isn't a plain public https URL (or one
+        `LLM_BYOK_ALLOWED_HOSTS` allows), or has a query, fragment, bad port
+        or malformed IPv6 literal, is 400 `base_url_refused`. Without an
+        encryption key configured, 400 `credential_unusable`.
       operationId: saveLlmKey
       requestBody:
         content:
@@ -1694,12 +1697,16 @@ paths:
         on the server: a key the provider now rejects is 400 `key_rejected`, a
         model id the listing doesn't contain is 400 `model_unknown`, and the
         model stays as it was. A provider that can't be checked doesn't stop
-        the change. The body is
+        the change. A saved key that can't be decrypted or sent is 400
+        `saved_key_unreadable`, and a saved base URL that is no longer a public
+        https URL is 400 `base_url_refused`. The body is
         exactly `{model}`: a non-empty string of at most 255 characters after
         trimming (so surrounding spaces don't count, and a blank one is
         refused), with no NUL and no repeated member, sent as
         `application/json`; anything else is 400 `invalid_request`. Without a saved key, or if it is removed meanwhile,
-        404 `no_saved_key`.
+        404 `no_saved_key`. If the key is replaced (another key or base URL)
+        while the model is checked, nothing changes and the answer is 409
+        `key_changed`: choose the model again.
       operationId: changeLlmKeyModel
       requestBody:
         required: true
@@ -1726,6 +1733,11 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404":
           description: No saved key (`no_saved_key`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: The key was replaced while the model was checked (`key_changed`); nothing changed
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }

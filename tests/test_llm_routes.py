@@ -26,6 +26,7 @@ from legal_ml_core import (
     purge_owner_llm_data,
 )
 from legal_ml_core.llm import access, client as llm_client, models_list
+from legal_ml_core.llm import suggest as llm_suggest
 from legal_ml_core.llm.prompts import DEFAULT_TEMPLATE
 from legal_ml_core.llm.suggest import METER_DOWN_MESSAGE, process_llm_annotation_task
 from legal_ml_core.queue_contract import llm_active_job_key
@@ -406,8 +407,10 @@ def test_a_deeply_nested_body_is_a_400_not_a_500(client, outsider):
     assert resp.get_json()["code"] == "invalid_request"
 
 
-def test_the_answer_names_the_base_url_of_the_row_that_changed(client, outsider, monkeypatch):
-    """A PUT from another tab that lands after the lookup must not leave a stale URL in the answer."""
+def test_a_base_url_changed_after_the_lookup_is_key_changed(client, outsider, monkeypatch):
+    """A PUT from another tab that lands after the lookup changed the key the model
+    was checked against: the model isn't written to it, and the answer is 409, so
+    no stale URL is ever answered."""
     _save_key(client, outsider)
     # Unbound, so a column query like db.session.query(LLMCredential.base_url) stays one.
     real_filter_by = type(LLMCredential.query).filter_by
@@ -434,8 +437,11 @@ def test_the_answer_names_the_base_url_of_the_row_that_changed(client, outsider,
 
     monkeypatch.setattr(type(LLMCredential.query), "filter_by", filter_by)
     resp = _change_model(client, outsider, {"model": "mistral-small-latest"})
-    assert resp.status_code == 200
-    assert resp.get_json() == {"base_url": "https://api.mistral.ai/v1", "model": "mistral-small-latest"}
+    assert resp.status_code == 409
+    assert resp.get_json()["code"] == "key_changed"
+    db.session.expire_all()
+    row = LLMCredential.query.one()
+    assert (row.base_url, row.model) == ("https://api.mistral.ai/v1", "my-model")
 
 
 def test_a_key_removed_while_the_model_changes_is_404_not_a_500(client, outsider, monkeypatch):
@@ -2673,6 +2679,45 @@ def test_a_base_url_with_a_query_is_refused_before_the_provider_is_asked(client,
     assert key_check.calls == []
 
 
+def test_a_malformed_ipv6_base_url_is_refused_not_a_500(client, outsider, key_check):
+    _refusal(_put_key(client, outsider, base_url="https://[::1/v1"), 400, "base_url_refused")
+    assert key_check.calls == []
+    assert LLMCredential.query.count() == 0
+
+
+def test_a_key_with_a_lone_surrogate_is_refused_not_a_500(client, outsider, key_check):
+    # "\\ud800" in JSON decodes to a lone surrogate, which can't be encrypted or sent.
+    resp = client.put(
+        "/api/llm/key",
+        data='{"api_key": "\\ud800", "base_url": "https://api.example.org/v1", "model": "my-model"}',
+        content_type="application/json",
+        headers=outsider,
+    )
+    assert resp.status_code == 400
+    assert resp.get_json()["code"] == "invalid_request"
+    assert key_check.calls == []
+    assert LLMCredential.query.count() == 0
+
+
+def test_a_key_replaced_while_the_model_is_checked_keeps_its_model(client, app, outsider, monkeypatch):
+    """A PUT from another tab that lands during the provider check isn't given the model."""
+    _save_key(client, outsider)
+
+    def replaced_meanwhile(base_url, api_key, model):
+        row = LLMCredential.query.filter_by(owner_id=TEST_USER_ID).one()
+        row.encrypted_key = access.encrypt_key("sk-replaced")
+        row.base_url = OTHER
+        row.model = "their-model"
+        db.session.commit()
+
+    monkeypatch.setattr(llm_routes, "_check_with_provider", replaced_meanwhile)
+    body = _refusal(_change_model(client, outsider, {"model": "other-model"}), 409, "key_changed")
+    assert "Choose the model again" in body["error"]
+    db.session.expire_all()
+    row = LLMCredential.query.one()
+    assert (row.base_url, row.model) == (OTHER, "their-model")
+
+
 def test_changing_to_a_model_the_provider_doesnt_list_is_refused(client, outsider, key_check):
     key_check.payload = {"data": [{"id": "my-model"}]}
     assert _put_key(client, outsider).status_code == 200
@@ -2806,23 +2851,13 @@ def test_a_new_key_for_the_same_provider_still_runs(client, app, outsider, fake_
     assert provider.calls and provider.calls[0]["headers"]["Authorization"] == "Bearer sk-another"
 
 
-def _forget_acknowledgements(app):
-    from legal_ml_core.models import LLMAcknowledgement
-
-    with app.app_context():
-        LLMAcknowledgement.query.delete()
-        db.session.commit()
-
-
 def _without_destination(message):
     del message["destination"]
 
 
-def test_a_message_from_before_destinations_needs_an_acknowledgement(
-    client, app, outsider, fake_redis, provider
-):
+def test_a_message_from_before_destinations_is_refused(client, app, outsider, fake_redis, provider):
+    # It can't show which provider Start approved, so an acknowledgement isn't enough.
     _, task_ids, job_id = _byok_job(client, app, outsider)
-    _forget_acknowledgements(app)
 
     _run(fake_redis, _without_destination)
 
@@ -2832,22 +2867,12 @@ def test_a_message_from_before_destinations_needs_an_acknowledgement(
         "destination_changed",
         "api.example.org",
     )
+    assert body["error"] == llm_suggest.DESTINATION_CHANGED.format(destination="api.example.org")
     assert provider.calls == []
     _kept(task_ids)
 
 
-def test_a_message_from_before_destinations_runs_when_acknowledged(
-    client, app, outsider, fake_redis, provider
-):
-    _, _, job_id = _byok_job(client, app, outsider)
-
-    _run(fake_redis, _without_destination)
-
-    assert client.get(f"/api/llm/jobs/{job_id}", headers=outsider).get_json()["status"] == "completed"
-    assert provider.calls
-
-
-def test_a_message_from_before_destinations_checks_where_the_key_now_points(
+def test_a_message_from_before_destinations_names_where_the_key_now_points(
     client, app, outsider, fake_redis, provider
 ):
     _, _, job_id = _byok_job(client, app, outsider)

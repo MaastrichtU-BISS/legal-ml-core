@@ -32,9 +32,12 @@ While the version is 0.x, minor releases may contain breaking changes.
   model the same way with the saved key. A provider that doesn't list its
   models or can't be reached can't be checked, so the key or model is saved
   unchecked. PUT also refuses, before asking, a key with characters no header
-  can carry (400 `invalid_request`) and a base URL with a query, fragment or
-  bad port (400 `base_url_refused`), as `/models` does. The key and the
-  provider's answer are never logged.
+  can carry (400 `invalid_request`) and a base URL with a query, fragment,
+  bad port or malformed IPv6 literal (400 `base_url_refused`), as `/models`
+  does, and only then encrypts it. `PATCH` answers 409 `key_changed` if the
+  key is replaced while the model is checked, and holds no transaction open
+  while the provider answers. The key and the provider's answer are never
+  logged.
 - An LLM job sends text only where its consent was given (BAIGLE #233). Start
   and the active-learning LLM seed record the acknowledged `destination` in
   the `llm_queue` message. If the key changed while the job waited and now
@@ -42,7 +45,10 @@ While the version is 0.x, minor releases may contain breaking changes.
   points, the worker sends nothing: the job ends `failed` with `code`
   `destination_changed`, the new `destination`, and a message asking to
   confirm the new provider; labels made before stay. A message queued before
-  this release has no `destination` and needs only the acknowledgement. The
+  this release has no `destination`, so it can't show which provider Start
+  approved, and is refused the same way. A refused active-learning seed says
+  to confirm the provider before using AI suggestions again, since its Start
+  can't be pressed again. The
   acknowledgement's scope rule is one helper, `acknowledgement_scope(dataset)`,
   in `llm.access`.
 
