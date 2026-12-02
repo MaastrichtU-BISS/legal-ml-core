@@ -119,6 +119,7 @@ def test_an_llm_seed_queues_uuid_ids_as_strings(client, headers, dataset_id, fak
     resp = _start_llm_seed(client, headers, dataset_id)
 
     assert resp.status_code == 201, resp.get_json()
+    assert ids_load_as_uuids, "the seed never sized its job through _estimate"
     [job] = _queued(fake_redis)
     assert job["dataset_id"] == dataset_id
     pool = {task.id for task in AnnotationTask.query.filter_by(dataset_id=dataset_id)}

@@ -1154,6 +1154,7 @@ def test_start_queues_uuid_ids_as_strings(client, app, gated, fake_redis, ids_lo
     dataset_id, task_ids = _dataset(app)
     _ack(client, dataset_id, gated)
     _start_job(client, dataset_id, gated)
+    assert ids_load_as_uuids, "Start never sized its job through _estimate"
     job = json.loads(fake_redis.lindex("llm_queue", 0))
     assert job["dataset_id"] == dataset_id
     assert sorted(job["task_ids"]) == sorted(task_ids)
