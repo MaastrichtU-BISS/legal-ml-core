@@ -24,6 +24,27 @@ While the version is 0.x, minor releases may contain breaking changes.
   so a rescore while the job waits doesn't reorder the sample; `POST
   .../suggestions` and the estimate select the same items as before. The order
   is one helper, `queue_order(query)`, in `annotation_queue`.
+- `PUT /api/llm/key` asks the provider before saving (BAIGLE #240): it lists
+  the provider's chat models with the key, as `POST /api/llm/models` does. A
+  key the provider rejects is 400 `key_rejected`, and a model id the listing
+  doesn't contain (matched exactly) is 400 `model_unknown`; nothing is saved,
+  and a key saved before stays as it was. `PATCH /api/llm/key` checks the new
+  model the same way with the saved key. A provider that doesn't list its
+  models or can't be reached can't be checked, so the key or model is saved
+  unchecked. PUT also refuses, before asking, a key with characters no header
+  can carry (400 `invalid_request`) and a base URL with a query, fragment or
+  bad port (400 `base_url_refused`), as `/models` does. The key and the
+  provider's answer are never logged.
+- An LLM job sends text only where its consent was given (BAIGLE #233). Start
+  and the active-learning LLM seed record the acknowledged `destination` in
+  the `llm_queue` message. If the key changed while the job waited and now
+  points somewhere else, or the project has no acknowledgement for where it
+  points, the worker sends nothing: the job ends `failed` with `code`
+  `destination_changed`, the new `destination`, and a message asking to
+  confirm the new provider; labels made before stay. A message queued before
+  this release has no `destination` and needs only the acknowledgement. The
+  acknowledgement's scope rule is one helper, `acknowledgement_scope(dataset)`,
+  in `llm.access`.
 
 ## [0.24.0] - 2026-11-27
 

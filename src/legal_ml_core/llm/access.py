@@ -183,6 +183,11 @@ def credential_for_mode(owner_id, mode):
     return _checked(_byok_credential(owner_id))
 
 
+def acknowledgement_scope(dataset):
+    """What an acknowledgement covers: the dataset's project, else the dataset."""
+    return str(dataset.project_id or dataset.id)
+
+
 def acknowledgement(owner_id, scope_id, destination):
     return LLMAcknowledgement.query.filter_by(
         owner_id=owner_id, scope_id=scope_id, destination=destination

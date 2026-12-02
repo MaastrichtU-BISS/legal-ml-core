@@ -393,3 +393,64 @@ def test_an_llm_seed_on_a_paid_model_keeps_the_allowance(
 
     assert _start_llm_seed(client, headers, dataset_id).status_code == 201
     assert forgotten == []
+
+
+# A queued seed sends only where its consent was given (BAIGLE #233)
+
+
+def test_an_llm_seed_records_the_destination_it_checked(client, headers, dataset_id, fake_redis):
+    _ack(client, headers, dataset_id)
+    assert _start_llm_seed(client, headers, dataset_id).status_code == 201
+    [job] = _queued(fake_redis)
+    assert job["destination"] == DESTINATION
+
+
+def test_a_seed_whose_provider_changed_while_queued_sends_nothing(
+    client, app, headers, dataset_id, fake_redis, provider
+):
+    _ack(client, headers, dataset_id)
+    assert _start_llm_seed(client, headers, dataset_id).status_code == 201
+    labelled = label_next(client, headers, dataset_id, lambda text: "obligation", 1)
+    app.config["LLM_SHARED_ENDPOINT"] = {
+        **app.config["LLM_SHARED_ENDPOINT"],
+        "base_url": "https://elsewhere.test/v1",
+        "destination": "elsewhere.test",
+    }
+
+    _run_seed_job(fake_redis)
+
+    seed = state(client, headers, dataset_id)["seed"]
+    assert (seed["status"], seed["code"], seed["destination"]) == (
+        "failed",
+        "destination_changed",
+        "elsewhere.test",
+    )
+    assert "elsewhere.test" in seed["error"] and "changed" in seed["error"]
+    assert provider.calls == []
+    assert LLMSuggestion.query.count() == 0
+    # The label made before stays, and the loop goes on in the random order.
+    [task] = labelled
+    db.session.expire_all()
+    assert db.session.get(AnnotationTask, task["id"]).annotation_label == "obligation"
+    assert len(_first_batch(client, headers, dataset_id, set())) == 6
+
+
+def test_a_seed_from_before_destinations_needs_an_acknowledgement(
+    client, headers, dataset_id, fake_redis, provider
+):
+    from legal_ml_core.models import LLMAcknowledgement
+
+    _ack(client, headers, dataset_id)
+    assert _start_llm_seed(client, headers, dataset_id).status_code == 201
+    [raw] = fake_redis.lrange("llm_queue", 0, -1)
+    fake_redis.delete("llm_queue")
+    message = json.loads(raw)
+    del message["destination"]
+    LLMAcknowledgement.query.delete()
+    db.session.commit()
+
+    process_llm_annotation_task(message, fake_redis)
+
+    seed = state(client, headers, dataset_id)["seed"]
+    assert (seed["status"], seed["code"]) == ("failed", "destination_changed")
+    assert provider.calls == []

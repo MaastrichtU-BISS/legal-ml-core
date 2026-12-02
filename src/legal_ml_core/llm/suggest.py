@@ -18,7 +18,13 @@ from ..queue_contract import (
     refresh_llm_job,
     release_llm_job,
 )
-from .access import CredentialError, credential_for_mode, free_without_paid_fallback
+from .access import (
+    CredentialError,
+    acknowledgement,
+    acknowledgement_scope,
+    credential_for_mode,
+    free_without_paid_fallback,
+)
 from .client import LLMError, ProviderRateLimited, estimate_tokens
 from .config import int_setting
 from .metering import usage_meter
@@ -316,6 +322,17 @@ def process_llm_annotation_task(task_info, redis_client):
         credential = credential_for_mode(owner_id, task_info["mode"])
         if credential is None:
             raise CredentialError("The LLM key for this job is no longer available.")
+        if not _consented(credential, owner_id, dataset, task_info):
+            # Nothing is sent; labels made before stay (BAIGLE #233).
+            _set_status(
+                redis_client,
+                job_id,
+                status="failed",
+                error=DESTINATION_CHANGED.format(destination=credential.destination),
+                code="destination_changed",
+                destination=credential.destination,
+            )
+            return
         suggest_tasks(
             dataset,
             tasks,
@@ -350,6 +367,28 @@ def process_llm_annotation_task(task_info, redis_client):
     else:
         _order_seed(dataset, task_info)
         _set_status(redis_client, job_id, status="completed")
+
+
+DESTINATION_CHANGED = (
+    "The AI provider changed since this job started. Confirm that this project's "
+    "text may be sent to {destination}, then start the job again."
+)
+
+
+def _consented(credential, owner_id, dataset, task_info):
+    """Whether the job may send text where the key now points.
+
+    Start recorded the destination it checked; a key changed while the job
+    waited may point elsewhere. A message queued before ``destination`` was
+    recorded has only the acknowledgement to go by.
+    """
+    recorded = task_info.get("destination")
+    if recorded is not None and recorded != credential.destination:
+        return False
+    return (
+        acknowledgement(owner_id, acknowledgement_scope(dataset), credential.destination)
+        is not None
+    )
 
 
 def _order_seed(dataset, task_info):

@@ -157,6 +157,8 @@ def _llm_seed_job(dataset, credential):
         "dataset_id": str(dataset.id),
         "owner_id": str(get_jwt_identity()),
         "mode": credential.mode,
+        # Where the user agreed the text may go (BAIGLE #233).
+        "destination": credential.destination,
         "task_ids": [str(task.id) for task in tasks],
         "seed_batch_size": dataset.al_config.batch_size,
     }

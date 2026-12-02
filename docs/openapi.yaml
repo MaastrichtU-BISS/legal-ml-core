@@ -1655,6 +1655,16 @@ paths:
     put:
       tags: [llm]
       summary: Save the caller's own key (write-only, encrypted at rest)
+      description: |
+        Before saving, the server lists the provider's chat models with this key
+        (as `POST /api/llm/models` does). A key the provider rejects is 400
+        `key_rejected`, and a model id the listing doesn't contain, matched
+        exactly, is 400 `model_unknown`; either way nothing is saved or changed.
+        A provider that doesn't list its models or can't be reached can't be
+        checked, and the key is saved unchecked. A key with characters no
+        header can carry is 400 `invalid_request`, and a base URL with a query,
+        fragment or bad port is 400 `base_url_refused`, before the provider is
+        asked.
       operationId: saveLlmKey
       requestBody:
         content:
@@ -1679,7 +1689,12 @@ paths:
       summary: Change the saved key's model without sending the key
       description: |
         Updates only the model of the caller's saved key. The key and base URL
-        are untouched, and the key is never decrypted or returned. The body is
+        are untouched, and the key is never returned. Before the change, the
+        server lists the provider's chat models with the saved key, decrypted
+        on the server: a key the provider now rejects is 400 `key_rejected`, a
+        model id the listing doesn't contain is 400 `model_unknown`, and the
+        model stays as it was. A provider that can't be checked doesn't stop
+        the change. The body is
         exactly `{model}`: a non-empty string of at most 255 characters after
         trimming (so surrounding spaces don't count, and a blank one is
         refused), with no NUL and no repeated member, sent as
@@ -2060,7 +2075,11 @@ paths:
         the third wait, or when a wait would take the job past 600 s of waiting
         in all, the job stops at once with `provider_limited`, keeping its work
         and its counts. A key with no quota left ends the job `failed`, its
-        work kept.
+        work kept. A job whose key now points somewhere other than the
+        destination acknowledged at Start, or somewhere this project hasn't
+        acknowledged, sends nothing and ends `failed` with `code`
+        `destination_changed` and the new `destination`; labels made before
+        stay. The active-learning LLM seed reports the same in its `seed`.
       operationId: getLlmJob
       responses:
         "200":
@@ -2085,6 +2104,15 @@ paths:
                   daily:
                     type: boolean
                     description: With `provider_limited`, true when the daily allowance is used up.
+                  code:
+                    type: string
+                    enum: [destination_changed]
+                    description: With `failed`, why, when the worker refused to send.
+                  destination:
+                    type: string
+                    description: >-
+                      With `destination_changed`, where the key now points: the
+                      destination to acknowledge before starting again.
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
   # ----------------------------------------------------------- summarization
