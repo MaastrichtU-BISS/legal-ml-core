@@ -33,6 +33,12 @@ class Credential:
     destination: str
     extra_body: dict = field(default_factory=dict)
 
+    @property
+    def host(self):
+        """The lower-cased host the key sends to. For the shared key,
+        ``destination`` is the operator's label and says nothing about it."""
+        return (urlparse(self.base_url).hostname or "").lower()
+
     def client(self):
         return OpenAICompatibleClient(
             self.base_url, self.api_key, self.model, self.extra_body

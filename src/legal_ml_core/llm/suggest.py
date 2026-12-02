@@ -322,9 +322,14 @@ def process_llm_annotation_task(task_info, redis_client):
         credential = credential_for_mode(owner_id, task_info["mode"])
         if credential is None:
             raise CredentialError("The LLM key for this job is no longer available.")
-        if not _consented(credential, owner_id, dataset, task_info):
+        consent = _consent(credential, owner_id, dataset, task_info)
+        if consent != "given":
             # Nothing is sent; labels made before stay (BAIGLE #233).
-            refusal = SEED_DESTINATION_CHANGED if task_info.get("seed_batch_size") else DESTINATION_CHANGED
+            seed = bool(task_info.get("seed_batch_size"))
+            if consent == "changed":
+                refusal = SEED_DESTINATION_CHANGED if seed else DESTINATION_CHANGED
+            else:
+                refusal = SEED_NOT_CONFIRMED if seed else NOT_CONFIRMED
             _set_status(
                 redis_client,
                 job_id,
@@ -382,20 +387,35 @@ SEED_DESTINATION_CHANGED = (
     "using AI suggestions again."
 )
 
+# Refused, but nothing is known to have changed: the message has no recorded
+# destination or host, or the acknowledgement is gone.
+NOT_CONFIRMED = (
+    "BAIGLE couldn't confirm that this project's text may be sent to {destination}. "
+    "Confirm it, then start the job again."
+)
+SEED_NOT_CONFIRMED = (
+    "BAIGLE couldn't confirm that this project's text may be sent to {destination}, "
+    "so nothing was sent. Confirm it before using AI suggestions again."
+)
 
-def _consented(credential, owner_id, dataset, task_info):
-    """Whether the job may send text where the key now points.
 
-    Start recorded the destination it checked; a key changed while the job
-    waited may point elsewhere. A message queued before ``destination`` was
-    recorded can't show which provider Start approved, so it is refused.
+def _consent(credential, owner_id, dataset, task_info):
+    """``"given"`` if the job may send text where the key now points,
+    ``"changed"`` if it now points elsewhere, else ``"unconfirmed"``.
+
+    Start recorded the destination it checked and its host (the shared key's
+    destination is a label, so the host shows a moved shared endpoint). A
+    message without both, queued before they were recorded, can't show which
+    provider Start approved, so it is refused.
     """
-    if task_info.get("destination") != credential.destination:
-        return False
-    return (
-        acknowledgement(owner_id, acknowledgement_scope(dataset), credential.destination)
-        is not None
-    )
+    destination, host = task_info.get("destination"), task_info.get("host")
+    if destination is None or host is None:
+        return "unconfirmed"
+    if destination != credential.destination or host.lower() != credential.host:
+        return "changed"
+    if acknowledgement(owner_id, acknowledgement_scope(dataset), credential.destination) is None:
+        return "unconfirmed"
+    return "given"
 
 
 def _order_seed(dataset, task_info):

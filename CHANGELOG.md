@@ -34,19 +34,25 @@ While the version is 0.x, minor releases may contain breaking changes.
   unchecked. PUT also refuses, before asking, a key with characters no header
   can carry (400 `invalid_request`) and a base URL with a query, fragment,
   bad port or malformed IPv6 literal (400 `base_url_refused`), as `/models`
-  does, and only then encrypts it. `PATCH` answers 409 `key_changed` if the
+  does, and only then encrypts it. PUT refuses a model with a NUL or lone
+  surrogate as `PATCH` does, and its missing, blank or too-long fields are
+  `invalid_request` too. `PATCH` answers 409 `key_changed` if the
   key is replaced while the model is checked, and holds no transaction open
   while the provider answers. The key and the provider's answer are never
   logged.
 - An LLM job sends text only where its consent was given (BAIGLE #233). Start
-  and the active-learning LLM seed record the acknowledged `destination` in
-  the `llm_queue` message. If the key changed while the job waited and now
-  points somewhere else, or the project has no acknowledgement for where it
-  points, the worker sends nothing: the job ends `failed` with `code`
-  `destination_changed`, the new `destination`, and a message asking to
-  confirm the new provider; labels made before stay. A message queued before
-  this release has no `destination`, so it can't show which provider Start
-  approved, and is refused the same way. A refused active-learning seed says
+  and the active-learning LLM seed record the acknowledged `destination` and
+  the lower-cased `host` of the key's base URL in the `llm_queue` message
+  (the shared key's `destination` is the operator's label, so a moved
+  `LLM_SHARED_BASE_URL` shows only in the host). If the key changed while the
+  job waited and now points somewhere else, or the project has no
+  acknowledgement for where it points, the worker sends nothing: the job ends
+  `failed` with `code` `destination_changed`, the new `destination`, and a
+  message asking to confirm it; labels made before stay. The message says the
+  AI provider changed only when the destination or host did; otherwise it
+  says BAIGLE couldn't confirm the destination. A message queued before this
+  release has no `destination` or `host`, so it can't show which provider
+  Start approved, and is refused the same way. A refused active-learning seed says
   to confirm the provider before using AI suggestions again, since its Start
   can't be pressed again. The
   acknowledgement's scope rule is one helper, `acknowledgement_scope(dataset)`,

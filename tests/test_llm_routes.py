@@ -28,6 +28,7 @@ from legal_ml_core import (
 from legal_ml_core.llm import access, client as llm_client, models_list
 from legal_ml_core.llm import suggest as llm_suggest
 from legal_ml_core.llm.prompts import DEFAULT_TEMPLATE
+from legal_ml_core.models import LLMAcknowledgement
 from legal_ml_core.llm.suggest import METER_DOWN_MESSAGE, process_llm_annotation_task
 from legal_ml_core.queue_contract import llm_active_job_key
 from legal_ml_core.routes import llm as llm_routes
@@ -2867,7 +2868,9 @@ def test_a_message_from_before_destinations_is_refused(client, app, outsider, fa
         "destination_changed",
         "api.example.org",
     )
-    assert body["error"] == llm_suggest.DESTINATION_CHANGED.format(destination="api.example.org")
+    # Nothing is known to have changed, so the message doesn't say it did.
+    assert body["error"] == llm_suggest.NOT_CONFIRMED.format(destination="api.example.org")
+    assert "changed" not in body["error"]
     assert provider.calls == []
     _kept(task_ids)
 
@@ -2906,3 +2909,116 @@ def test_a_shared_key_moved_to_another_provider_while_queued_sends_nothing(
         "elsewhere.test",
     )
     assert provider.calls == []
+
+
+def test_start_records_the_host_it_checked(client, app, gated, fake_redis):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    _start_job(client, dataset_id, gated)
+    message = json.loads(fake_redis.lindex("llm_queue", 0))
+    assert (message["destination"], message["host"]) == (DESTINATION, "llm.test")
+
+
+def test_a_shared_endpoint_moved_under_the_same_name_while_queued_sends_nothing(
+    client, app, gated, fake_redis, provider
+):
+    # The shared key's destination is the operator's label, so the host is checked too.
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    job_id = _start_job(client, dataset_id, gated)
+    app.config["LLM_SHARED_ENDPOINT"] = {
+        **app.config["LLM_SHARED_ENDPOINT"],
+        "base_url": "https://ELSEWHERE.test/v1",
+    }
+
+    _run(fake_redis)
+
+    body = client.get(f"/api/llm/jobs/{job_id}", headers=gated).get_json()
+    assert (body["status"], body["code"], body["destination"]) == (
+        "failed",
+        "destination_changed",
+        DESTINATION,
+    )
+    assert body["error"] == llm_suggest.DESTINATION_CHANGED.format(destination=DESTINATION)
+    assert provider.calls == []
+
+
+def test_a_host_in_another_case_is_the_same_host(client, app, gated, fake_redis, provider):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    job_id = _start_job(client, dataset_id, gated)
+    app.config["LLM_SHARED_ENDPOINT"] = {
+        **app.config["LLM_SHARED_ENDPOINT"],
+        "base_url": "https://LLM.Test/v1",
+    }
+
+    _run(fake_redis)
+
+    assert client.get(f"/api/llm/jobs/{job_id}", headers=gated).get_json()["status"] == "completed"
+
+
+def _without_host(message):
+    del message["host"]
+
+
+def test_a_message_with_a_destination_but_no_host_is_refused(client, app, gated, fake_redis, provider):
+    dataset_id, _ = _dataset(app)
+    _ack(client, dataset_id, gated)
+    job_id = _start_job(client, dataset_id, gated)
+
+    _run(fake_redis, _without_host)
+
+    body = client.get(f"/api/llm/jobs/{job_id}", headers=gated).get_json()
+    assert (body["status"], body["code"]) == ("failed", "destination_changed")
+    assert body["error"] == llm_suggest.NOT_CONFIRMED.format(destination=DESTINATION)
+    assert provider.calls == []
+
+
+def test_an_acknowledgement_withdrawn_while_queued_is_not_called_a_change(
+    client, app, outsider, fake_redis, provider
+):
+    _, task_ids, job_id = _byok_job(client, app, outsider)
+    with app.app_context():
+        LLMAcknowledgement.query.delete()
+        db.session.commit()
+
+    _run(fake_redis)
+
+    body = client.get(f"/api/llm/jobs/{job_id}", headers=outsider).get_json()
+    assert (body["status"], body["code"], body["destination"]) == (
+        "failed",
+        "destination_changed",
+        "api.example.org",
+    )
+    assert body["error"] == (
+        "BAIGLE couldn't confirm that this project's text may be sent to api.example.org. "
+        "Confirm it, then start the job again."
+    )
+    assert provider.calls == []
+    _kept(task_ids)
+
+
+# PUT screens the model as PATCH does
+
+
+@pytest.mark.parametrize("model", ["my\\u0000model", "m\\ud800"])
+def test_put_refuses_a_model_no_database_can_store(client, outsider, key_check, model):
+    key_check.payload = {"data": [{"id": "my-model"}]}
+    body = (
+        '{"api_key": "%s", "base_url": "https://api.example.org/v1", "model": "%s"}'
+        % (SECRET, model)
+    )
+    resp = client.put("/api/llm/key", data=body, content_type="application/json", headers=outsider)
+    _refusal(resp, 400, "invalid_request")
+    assert key_check.calls == []
+    assert LLMCredential.query.count() == 0
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"model": ""}, {"model": "   "}, {"api_key": None}, {"model": "m" * 256}, {"base_url": "https://a.org/" + "x" * 500}],
+)
+def test_put_names_a_bad_field_invalid_request(client, outsider, fields):
+    body = {"api_key": SECRET, "base_url": "https://api.example.org/v1", "model": "my-model", **fields}
+    _refusal(client.put("/api/llm/key", json=body, headers=outsider), 400, "invalid_request")
+    assert LLMCredential.query.count() == 0

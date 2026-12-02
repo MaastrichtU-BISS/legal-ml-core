@@ -159,6 +159,7 @@ def _llm_seed_job(dataset, credential):
         "mode": credential.mode,
         # Where the user agreed the text may go (BAIGLE #233).
         "destination": credential.destination,
+        "host": credential.host,
         "task_ids": [str(task.id) for task in tasks],
         "seed_batch_size": dataset.al_config.batch_size,
     }

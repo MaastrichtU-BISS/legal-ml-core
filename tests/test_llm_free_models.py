@@ -746,6 +746,7 @@ def test_a_provider_limited_seed_job_still_orders_what_it_suggested(
             "owner_id": TEST_USER_ID,
             "mode": "shared",
             "destination": DESTINATION,
+            "host": "llm.test",
             "task_ids": task_ids,
             "seed_batch_size": 1,
         },

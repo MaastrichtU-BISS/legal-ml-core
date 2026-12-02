@@ -1662,8 +1662,10 @@ paths:
         exactly, is 400 `model_unknown`; either way nothing is saved or changed.
         A provider that doesn't list its models or can't be reached can't be
         checked, and the key is saved unchecked. Before the provider is asked
-        or the key encrypted: a missing or blank field, or a key with
-        characters no header can carry, is 400 `invalid_request`, and a base
+        or the key encrypted: a missing or blank field, a base URL over 500 or
+        model over 255 characters, a model with a NUL or lone surrogate (as
+        `PATCH` refuses), or a key with characters no header can carry, is 400
+        `invalid_request`, and a base
         URL that isn't a plain public https URL (or one
         `LLM_BYOK_ALLOWED_HOSTS` allows), or has a query, fragment, bad port
         or malformed IPv6 literal, is 400 `base_url_refused`. Without an
@@ -2088,10 +2090,12 @@ paths:
         in all, the job stops at once with `provider_limited`, keeping its work
         and its counts. A key with no quota left ends the job `failed`, its
         work kept. A job whose key now points somewhere other than the
-        destination acknowledged at Start, or somewhere this project hasn't
-        acknowledged, sends nothing and ends `failed` with `code`
+        destination or host acknowledged at Start (a shared endpoint moved to
+        another host keeps its destination name), or somewhere this project
+        hasn't acknowledged, sends nothing and ends `failed` with `code`
         `destination_changed` and the new `destination`; labels made before
-        stay. The active-learning LLM seed reports the same in its `seed`.
+        stay. The `error` says the AI provider changed only when it did. The
+        active-learning LLM seed reports the same in its `seed`.
       operationId: getLlmJob
       responses:
         "200":

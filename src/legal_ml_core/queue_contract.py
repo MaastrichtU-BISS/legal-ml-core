@@ -320,6 +320,9 @@ class LLMAnnotationTaskPayload(TypedDict):
     # The destination Start checked the acknowledgement for; a message without
     # it, queued before it was recorded, is refused (BAIGLE #233).
     destination: NotRequired[str]
+    # The lower-cased host it sent to then: the shared key's destination is a
+    # label, so a moved shared endpoint keeps it. Refused without it, too.
+    host: NotRequired[str]
 
 
 class LLMJobStatus(TypedDict, total=False):

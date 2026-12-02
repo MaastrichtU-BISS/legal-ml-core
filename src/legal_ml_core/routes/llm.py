@@ -259,13 +259,16 @@ def save_key():
     model = data.get("model")
     for value in (api_key, base_url, model):
         if not isinstance(value, str) or not value.strip():
-            raise ApiError(400, "api_key, base_url and model are required.")
+            raise ApiError(400, "api_key, base_url and model are required.", code="invalid_request")
     if len(base_url) > 500 or len(model) > 255:
-        raise ApiError(400, "base_url or model is too long.")
+        raise ApiError(400, "base_url or model is too long.", code="invalid_request")
 
     base_url = base_url.strip().rstrip("/")
     api_key = api_key.strip()
     model = model.strip()
+    # As PATCH does: no NUL or lone surrogate, which no database can store.
+    if not _storable_text(model, 255):
+        raise ApiError(400, "The model name has characters it can't contain.", code="invalid_request")
     # The key's characters and the URL first, so neither can fail the encryption
     # or reach the provider; then the encryption, so a deployment without an
     # encryption key fails before the provider is asked.
@@ -883,6 +886,7 @@ def start_annotation(dataset_id):
                     # Where the user agreed the text may go; the worker sends
                     # nowhere else (BAIGLE #233).
                     "destination": credential.destination,
+                    "host": credential.host,
                     "task_ids": [str(task.id) for task in tasks],
                 }
             ),

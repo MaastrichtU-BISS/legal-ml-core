@@ -12,7 +12,12 @@ from cryptography.fernet import Fernet
 
 from legal_ml_core import AnnotationTask, LLMSuggestion, db
 from legal_ml_core.llm import access, client as llm_client
-from legal_ml_core.llm.suggest import SEED_DESTINATION_CHANGED, process_llm_annotation_task
+from legal_ml_core.llm.suggest import (
+    SEED_DESTINATION_CHANGED,
+    SEED_NOT_CONFIRMED,
+    process_llm_annotation_task,
+)
+from legal_ml_core.models import LLMAcknowledgement
 from legal_ml_core.routes import llm as llm_routes
 from tests.active_learning_helpers import label_next, link_dataset, start, state
 from tests.conftest import TEST_USER_ID
@@ -449,6 +454,9 @@ def test_a_seed_from_before_destinations_is_refused(client, headers, dataset_id,
 
     seed = state(client, headers, dataset_id)["seed"]
     assert (seed["status"], seed["code"], seed["destination"]) == ("failed", "destination_changed", DESTINATION)
+    # Nothing is known to have changed, so the message doesn't say it did.
+    assert seed["error"] == SEED_NOT_CONFIRMED.format(destination=DESTINATION)
+    assert "changed" not in seed["error"]
     assert provider.calls == []
 
 
@@ -503,3 +511,49 @@ def test_a_seed_whose_own_key_moved_to_another_host_sends_nothing(
     )
     assert provider.calls == []
     assert LLMSuggestion.query.count() == 0
+
+
+def test_an_llm_seed_records_the_host_it_checked(client, headers, dataset_id, fake_redis):
+    _ack(client, headers, dataset_id)
+    assert _start_llm_seed(client, headers, dataset_id).status_code == 201
+    [job] = _queued(fake_redis)
+    assert job["host"] == "llm.test"
+
+
+def test_a_seed_whose_shared_endpoint_moved_under_the_same_name_sends_nothing(
+    client, app, headers, dataset_id, fake_redis, provider
+):
+    # The shared key's destination is the operator's label, so the host is checked too.
+    _ack(client, headers, dataset_id)
+    assert _start_llm_seed(client, headers, dataset_id).status_code == 201
+    app.config["LLM_SHARED_ENDPOINT"] = {
+        **app.config["LLM_SHARED_ENDPOINT"],
+        "base_url": "https://elsewhere.test/v1",
+    }
+
+    _run_seed_job(fake_redis)
+
+    seed = state(client, headers, dataset_id)["seed"]
+    assert (seed["status"], seed["code"], seed["destination"]) == ("failed", "destination_changed", DESTINATION)
+    assert seed["error"] == SEED_DESTINATION_CHANGED.format(destination=DESTINATION)
+    assert provider.calls == []
+    assert LLMSuggestion.query.count() == 0
+
+
+def test_a_seed_whose_acknowledgement_was_withdrawn_is_not_called_a_change(
+    client, app, headers, dataset_id, fake_redis, provider
+):
+    _ack(client, headers, dataset_id)
+    assert _start_llm_seed(client, headers, dataset_id).status_code == 201
+    LLMAcknowledgement.query.delete()
+    db.session.commit()
+
+    _run_seed_job(fake_redis)
+
+    seed = state(client, headers, dataset_id)["seed"]
+    assert (seed["status"], seed["code"], seed["destination"]) == ("failed", "destination_changed", DESTINATION)
+    assert seed["error"] == (
+        f"BAIGLE couldn't confirm that this project's text may be sent to {DESTINATION}, so "
+        "nothing was sent. Confirm it before using AI suggestions again."
+    )
+    assert provider.calls == []
