@@ -725,7 +725,8 @@ def bulk_accept(dataset_id):
     if not check["unlocked"]:
         raise ApiError(
             403,
-            f"Bulk accept needs {check['min_sample']} checked text instances at "
+            f"Bulk accept needs {check['min_sample']} checked text "
+            f"instance{'' if check['min_sample'] == 1 else 's'} at "
             f"{check['threshold']:.0%} agreement.",
             code="agreement_not_met",
             agreement=check,
