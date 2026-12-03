@@ -13,7 +13,8 @@ While the version is 0.x, minor releases may contain breaking changes.
 - Messages the annotation screens show say "text instance" where they said
   "item" (BAIGLE #248): the task's document name (`<Dataset>, text instance 3`),
   "All text instances annotated", the label and held-back refusals, the
-  bulk-accept refusal and the label-set refusal. The kit exchange file keeps
+  bulk-accept refusal and the label-set refusal (and its OpenAPI example). The
+  publishing round-trip check says "Predictions match on N text instances". The kit exchange file keeps
   its `item N` document names.
 
 ### Fixed

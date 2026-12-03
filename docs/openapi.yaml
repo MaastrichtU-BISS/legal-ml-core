@@ -273,7 +273,7 @@ paths:
         "Use at most 50 labels.", "Label names can't be empty.",
         "Keep each label name to 100 characters or fewer.",
         "Two labels have the same name.",
-        "'<label>' is already used on labelled items, so it can't be renamed or removed."
+        "'<label>' is already used on labelled text instances, so it can't be renamed or removed."
         and "Labels can only be set for single-label tasks such as Text
         Classification." Fix typos in typed labels with
         `PUT /datasets/{dataset_id}/labels` first: once named, they can't be
