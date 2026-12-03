@@ -236,3 +236,71 @@ def test_the_cap_is_not_listed_as_a_model_setting(client, auth_headers):
     response = client.get("/api/models/available", headers=auth_headers)
 
     assert "max_text_instances" not in json.dumps(response.get_json())
+
+
+def test_a_cap_keeps_a_rare_label(app, fake_redis, tmp_path):
+    """98 civil and 2 criminal: a cap of 10 picked at random would often keep
+    no criminal text instance; both stay, so the Model still sees two labels."""
+    path = tmp_path / "rare.csv"
+    labels = ["civil"] * 98 + ["criminal"] * 2
+    pd.DataFrame({"text": [f"document number {n} about case {n}" for n in range(100)], "label": labels}).to_csv(
+        path, index=False
+    )
+    dataset_id = _dataset(app, path, 100, "classification")
+
+    job, seen = _run(
+        app, fake_redis, dataset_id, "logistic_regression", "classification", {"max_text_instances": 10}
+    )
+
+    numbers = _numbers(seen["texts"])
+    assert len(numbers) == 10
+    assert {98, 99} <= set(numbers)
+    assert numbers == sorted(numbers)
+    assert job.status == "completed", job.error_message
+
+
+def test_a_null_seed_still_picks_the_same_text_instances(app, fake_redis, tmp_path):
+    dataset_id = _classifying(app, tmp_path)
+    parameters = {"max_text_instances": 12, "random_state": None}
+
+    _, first = _run(app, fake_redis, dataset_id, "naive_bayes", "classification", parameters)
+    _, second = _run(app, fake_redis, dataset_id, "naive_bayes", "classification", parameters)
+
+    assert first["texts"] == second["texts"]
+
+
+def test_a_cluster_count_above_the_cap_is_refused(app):
+    with app.app_context():
+        dataset = Dataset(owner_id=TEST_USER_ID, name="D", file_path="x.csv", row_count=100, task_type="clustering")
+        assert parameter_refusal("kmeans", {"n_clusters": 15, "max_text_instances": 10}, dataset) == {
+            "error": f"Number of Clusters cannot be more than the 10 text instances set in {LABEL}.",
+            "field": "n_clusters",
+        }
+        assert parameter_refusal("kmeans", {"n_clusters": 8, "max_text_instances": 10}, dataset) is None
+
+
+class OutOfMemoryTrainer(MLModelTrainer):
+    def train_classification_model(self, texts, labels, model_type, parameters):
+        raise MemoryError()
+
+
+def test_a_bare_memory_error_is_recorded_by_name(app, fake_redis, tmp_path):
+    dataset_id = _classifying(app, tmp_path)
+    with app.app_context():
+        model = Model(owner_id=TEST_USER_ID, dataset_id=dataset_id, name="M", model_type="naive_bayes",
+                      parameters={}, status="training")
+        db.session.add(model)
+        db.session.flush()
+        job = TrainingJob(owner_id=TEST_USER_ID, model_id=model.id, status="pending")
+        db.session.add(job)
+        db.session.commit()
+        dataset = db.session.get(Dataset, dataset_id)
+        process_training_task(
+            {"job_id": job.id, "model_id": model.id, "dataset_id": dataset_id, "model_type": "naive_bayes",
+             "parameters": {}, "dataset_path": dataset.file_path, "task_type": "classification",
+             "preprocessing_options": {}},
+            fake_redis,
+            app.config["MODEL_FOLDER"],
+            trainer_factory=OutOfMemoryTrainer,
+        )
+        assert db.session.get(TrainingJob, job.id).error_message == "MemoryError"

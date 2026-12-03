@@ -939,8 +939,20 @@ def parameter_refusal(model_type, parameters, dataset=None):
     chosen = effective_parameters(model_type, parameters)
 
     if dataset is not None:
+        # A run trains on at most `max_text_instances` text instances, so a
+        # count kept within the rows is kept within that cap too (BAIGLE #250).
+        cap = parameters.get("max_text_instances")
+        capped = cap is not None and cap < dataset.row_count
         for name, field in fields.items():
-            if field.get("at_most_rows") and chosen[name] > dataset.row_count:
+            if not field.get("at_most_rows"):
+                continue
+            if capped and chosen[name] > cap:
+                return {
+                    "error": f"{field['label']} cannot be more than the {cap} text instances "
+                    f"set in {TEXT_INSTANCE_CAP['label']}.",
+                    "field": name,
+                }
+            if chosen[name] > dataset.row_count:
                 rows = "1 row" if dataset.row_count == 1 else f"{dataset.row_count} rows"
                 return {"error": f"{field['label']} cannot be more than the {rows} in this Dataset.", "field": name}
 

@@ -18,6 +18,10 @@ While the version is 0.x, minor releases may contain breaking changes.
   settings pick the same text instances, for every task type (rows, entity
   spans and summaries). Any other value is refused with a 400 whose `field` is
   `max_text_instances`. Every run's metrics now include `text_instances_used`.
+  For a label-based task every label keeps up to two text instances first, so a
+  cap does not drop a rare label, and a cluster count above the cap is refused.
+- A failed run whose error has no text (a bare `MemoryError`) records the
+  error's name, so the app can still say why it failed.
 
 ### Changed
 
