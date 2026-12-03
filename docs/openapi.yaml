@@ -1989,6 +1989,12 @@ paths:
       tags: [llm]
       summary: Agreement of the latest model and prompt with human decisions
       operationId: getLlmAgreement
+      description: >-
+        `checked` counts text instances whose suggestion from the latest model
+        and prompt a person confirmed or corrected. `checkable` counts the
+        pending, not held-back text instances that could still add to it
+        (skipped ones aren't served again, so aren't counted); it is there
+        before any suggestion too.
       responses:
         "200": { description: OK }
         "401": { $ref: "#/components/responses/Unauthorized" }

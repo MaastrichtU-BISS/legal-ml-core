@@ -681,10 +681,22 @@ def _agreement(dataset):
     )
     min_sample = int_setting("LLM_AGREEMENT_MIN_SAMPLE")
     threshold = float_setting("LLM_AGREEMENT_THRESHOLD")
+    # ``checked`` and ``checkable`` count from the same text instances: this
+    # Dataset's, held-back ones left out (the holdout is drawn from text
+    # instances no LLM touched, so none of them is ever checked).
+    base = (
+        AnnotationTask.dataset_id == dataset.id,
+        AnnotationTask.is_holdout.is_(False),
+    )
     result = {
         "model": latest.model if latest else None,
         "prompt_version": latest.prompt_version if latest else None,
         "checked": 0,
+        # How many could still add to ``checked``: the pending ones Try it can
+        # ask the AI about. A skipped one isn't served again, so isn't counted.
+        "checkable": AnnotationTask.query.filter(
+            *base, AnnotationTask.status == "pending"
+        ).count(),
         "agreed": 0,
         "rate": None,
         "min_sample": min_sample,
@@ -698,7 +710,7 @@ def _agreement(dataset):
         db.session.query(LLMSuggestion.label, AnnotationTask.annotation_label)
         .join(AnnotationTask)
         .filter(
-            AnnotationTask.dataset_id == dataset.id,
+            *base,
             AnnotationTask.status == "annotated",
             AnnotationTask.label_source.in_(CONFIRMED_SOURCES),
             LLMSuggestion.model == latest.model,

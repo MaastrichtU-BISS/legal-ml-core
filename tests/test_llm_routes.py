@@ -805,6 +805,40 @@ def test_bulk_accept_marks_provenance(client, app, gated, provider):
     assert suggestion.bulk_agreement["rate"] == 0.9
 
 
+def _agreement(client, dataset_id, headers):
+    return client.get(f"/api/llm/datasets/{dataset_id}/agreement", headers=headers).get_json()
+
+
+def test_checkable_counts_pending_text_instances_before_any_suggestion(client, app, gated):
+    dataset_id, _ = _dataset(app, tasks=4)
+    body = _agreement(client, dataset_id, gated)
+    assert body["model"] is None
+    assert body["checkable"] == 4
+
+
+def test_checkable_drops_when_one_is_confirmed(client, app, gated, provider):
+    dataset_id, task_ids = _dataset(app, tasks=4)
+    _ack(client, dataset_id, gated)
+    _suggest(client, dataset_id, task_ids, gated)
+    assert _agreement(client, dataset_id, gated)["checkable"] == 4
+
+    suggestion = LLMSuggestion.query.filter_by(task_id=task_ids[0]).one()
+    client.post(f"/api/llm/suggestions/{suggestion.id}/confirm", json={}, headers=gated)
+
+    body = _agreement(client, dataset_id, gated)
+    assert body["checked"] == 1
+    assert body["checkable"] == 3
+
+
+def test_checkable_leaves_out_held_back_and_skipped_text_instances(client, app, gated):
+    dataset_id, task_ids = _dataset(app, tasks=5)
+    with app.app_context():
+        db.session.get(AnnotationTask, task_ids[0]).is_holdout = True
+        db.session.get(AnnotationTask, task_ids[1]).status = "skipped"
+        db.session.commit()
+    assert _agreement(client, dataset_id, gated)["checkable"] == 3
+
+
 def test_a_new_prompt_starts_agreement_from_zero(client, app, gated, provider):
     dataset_id, task_ids = _check_items(client, app, gated, total=32, checked=30)
     provider.content = json.dumps({"in_scope": True, "reason": "ok"})
