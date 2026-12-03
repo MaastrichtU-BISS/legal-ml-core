@@ -173,7 +173,7 @@ def _ready_credential(dataset):
     return credential
 
 
-def _pending_tasks(dataset, task_ids=None):
+def _pending_tasks(dataset, task_ids=None, limit=None):
     query = AnnotationTask.query.filter(
         AnnotationTask.dataset_id == dataset.id,
         AnnotationTask.status == "pending",
@@ -184,7 +184,10 @@ def _pending_tasks(dataset, task_ids=None):
         if not isinstance(task_ids, list):
             raise ApiError(400, "task_ids must be a list.")
         query = query.filter(AnnotationTask.id.in_(task_ids))
-    return queue_order(query).all()
+    query = queue_order(query)
+    if limit is not None:
+        query = query.limit(limit)
+    return query.all()
 
 
 @llm_bp.route("/status", methods=["GET"])
@@ -842,6 +845,39 @@ def estimate_annotation(dataset_id):
     return jsonify(_estimate(dataset, credential, _body().get("task_ids"))[1]), 200
 
 
+QUEUE_CHANGED_MESSAGE = (
+    "The text instances still to label changed since the cost was worked out. Work it out again."
+)
+
+
+def _task_ids_within_prefix(dataset, data):
+    """The ids Start labels, checked against the queue the estimate read (BAIGLE #258).
+
+    ``queue_prefix`` is the first N pending, not held-back text instances in
+    queue order as the estimate took them. A rescore since then can put others
+    first, so Start refuses unless the queue still starts with them. Without
+    ``queue_prefix`` the request's ``task_ids`` are used as before.
+    """
+    prefix = data.get("queue_prefix")
+    if prefix is None:
+        return data.get("task_ids")
+    if not isinstance(prefix, list) or not prefix:
+        raise ApiError(400, "queue_prefix must be a non-empty list of task ids.")
+    prefix = [str(task_id) for task_id in prefix]
+    current = [str(task.id) for task in _pending_tasks(dataset, limit=len(prefix))]
+    if current != prefix:
+        raise ApiError(409, QUEUE_CHANGED_MESSAGE, code="queue_changed")
+    task_ids = data.get("task_ids")
+    if task_ids is None:
+        return prefix
+    if not isinstance(task_ids, list):
+        raise ApiError(400, "task_ids must be a list.")
+    in_prefix = set(prefix)
+    if any(str(task_id) not in in_prefix for task_id in task_ids):
+        raise ApiError(400, "task_ids must all be in queue_prefix.")
+    return task_ids
+
+
 @llm_bp.route("/datasets/<dataset_id>/annotate", methods=["POST"])
 @jwt_required()
 def start_annotation(dataset_id):
@@ -852,10 +888,9 @@ def start_annotation(dataset_id):
         raise ApiError(400, "Review the estimate, then send confirm_estimate: true.")
 
     credential = _ready_credential(dataset)
+    task_ids = _task_ids_within_prefix(dataset, data)
     # The user saw the provider's allowance in the estimate; Start doesn't ask again.
-    tasks, estimate = _estimate(
-        dataset, credential, data.get("task_ids"), provider_allowance=False
-    )
+    tasks, estimate = _estimate(dataset, credential, task_ids, provider_allowance=False)
     if not tasks:
         raise ApiError(400, "There are no pending text instances to annotate.")
     if not estimate["within_budget"]:

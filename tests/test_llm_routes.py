@@ -1209,6 +1209,106 @@ def test_start_queues_the_sample_in_the_order_the_queue_serves_it(client, app, g
     assert job["task_ids"] == [str(task_ids[row]) for row in QUEUE_ROWS] == _walk_queue(client, gated)
 
 
+# Start checks the queue the estimate read (BAIGLE #258): a rescore between the
+# estimate and Start can put other text instances first.
+
+
+def _start_prefix(client, dataset_id, headers, **body):
+    return client.post(
+        f"/api/llm/datasets/{dataset_id}/annotate",
+        json={"confirm_estimate": True, **body},
+        headers=headers,
+    )
+
+
+def _first_in_queue(task_ids, n):
+    return [str(task_ids[row]) for row in QUEUE_ROWS[:n]]
+
+
+def test_a_rescore_after_the_estimate_makes_start_refuse(client, app, gated, fake_redis):
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    prefix = _first_in_queue(task_ids, 2)
+    with app.app_context():
+        # The rescore: a third text instance moves ahead of the estimate's two.
+        db.session.get(AnnotationTask, task_ids[QUEUE_ROWS[2]]).score = 0.95
+        db.session.commit()
+
+    resp = _start_prefix(client, dataset_id, gated, queue_prefix=prefix, task_ids=prefix)
+
+    assert resp.status_code == 409
+    body = resp.get_json()
+    assert body["code"] == "queue_changed"
+    assert body["error"] == llm_routes.QUEUE_CHANGED_MESSAGE
+    assert fake_redis.llen("llm_queue") == 0
+    assert fake_redis.get(llm_active_job_key(TEST_USER_ID)) is None
+
+
+def test_start_refuses_when_fewer_are_left_than_the_prefix(client, app, gated, fake_redis):
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    prefix = _first_in_queue(task_ids, len(QUEUE_ROWS))
+    with app.app_context():
+        db.session.get(AnnotationTask, task_ids[QUEUE_ROWS[-1]]).status = "annotated"
+        db.session.commit()
+
+    resp = _start_prefix(client, dataset_id, gated, queue_prefix=prefix)
+
+    assert resp.status_code == 409
+    assert resp.get_json()["code"] == "queue_changed"
+    assert fake_redis.llen("llm_queue") == 0
+
+
+def test_a_matching_prefix_queues_only_the_task_ids_sent(client, app, gated, fake_redis):
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    prefix = _first_in_queue(task_ids, 3)
+    # The second was already answered by the AI, so the estimate left it out.
+    sent = [prefix[0], prefix[2]]
+
+    resp = _start_prefix(client, dataset_id, gated, queue_prefix=prefix, task_ids=sent)
+
+    assert resp.status_code == 202
+    assert resp.get_json()["estimate"]["tasks"] == 2
+    job = json.loads(fake_redis.lindex("llm_queue", 0))
+    assert job["task_ids"] == sent
+
+
+def test_a_prefix_without_task_ids_queues_the_whole_prefix(client, app, gated, fake_redis):
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    prefix = _first_in_queue(task_ids, 3)
+
+    assert _start_prefix(client, dataset_id, gated, queue_prefix=prefix).status_code == 202
+    assert json.loads(fake_redis.lindex("llm_queue", 0))["task_ids"] == prefix
+
+
+def test_task_ids_outside_the_prefix_are_refused(client, app, gated, fake_redis):
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    prefix = _first_in_queue(task_ids, 2)
+    outside = str(task_ids[QUEUE_ROWS[3]])
+
+    resp = _start_prefix(
+        client, dataset_id, gated, queue_prefix=prefix, task_ids=[prefix[0], outside]
+    )
+
+    assert resp.status_code == 400
+    assert fake_redis.llen("llm_queue") == 0
+    assert fake_redis.get(llm_active_job_key(TEST_USER_ID)) is None
+
+
+@pytest.mark.parametrize("prefix", [[], "abc", {"a": 1}])
+def test_a_queue_prefix_must_be_a_non_empty_list(client, app, gated, fake_redis, prefix):
+    dataset_id, _ = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+
+    resp = _start_prefix(client, dataset_id, gated, queue_prefix=prefix)
+
+    assert resp.status_code == 400
+    assert fake_redis.llen("llm_queue") == 0
+
+
 def test_the_estimate_counts_a_scored_sample_as_before(client, app, gated):
     dataset_id, task_ids = _scored_dataset(app)
     body = client.post(

@@ -37,6 +37,15 @@ While the version is 0.x, minor releases may contain breaking changes.
 
 ### Fixed
 
+- `POST /api/llm/datasets/<id>/annotate` (Start) takes an optional
+  `queue_prefix` (BAIGLE #258): the first N pending, not held-back text
+  instances in queue order as the estimate took them. A rescore that lands
+  between the estimate and Start can put other text instances first; Start
+  then refuses with 409 `queue_changed` ("The text instances still to label
+  changed since the cost was worked out. Work it out again.") and claims and
+  queues nothing. When the queue still starts with them, `task_ids` must all be
+  in the prefix (else 400) and left out means the whole prefix. Without
+  `queue_prefix` Start works as before.
 - `POST /api/llm/datasets/<id>/annotate` (Start) and starting the
   active-learning loop with an LLM seed no longer fail with a 500 on Postgres
   (BAIGLE #241). The host's tables load ids as `uuid.UUID`, which the queue's
