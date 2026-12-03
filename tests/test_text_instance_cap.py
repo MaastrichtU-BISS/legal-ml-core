@@ -128,6 +128,7 @@ def test_a_capped_run_trains_on_that_many_text_instances_in_dataset_order(app, f
     assert len(numbers) == 12
     assert numbers == sorted(numbers)
     assert job.metrics["text_instances_used"] == 12
+    assert job.metrics["text_instances_left_out"] == 18
 
 
 def test_the_same_settings_pick_the_same_text_instances(app, fake_redis, tmp_path):
@@ -152,6 +153,7 @@ def test_no_cap_or_a_cap_above_the_dataset_size_uses_every_text_instance(app, fa
     assert job.status == "completed", job.error_message
     assert _numbers(seen["texts"]) == list(range(30))
     assert job.metrics["text_instances_used"] == 30
+    assert job.metrics["text_instances_left_out"] == 0
 
 
 def test_a_span_task_trains_on_at_most_the_cap(app, fake_redis, tmp_path):

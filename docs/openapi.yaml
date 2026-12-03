@@ -2488,7 +2488,8 @@ components:
           type: [object, "null"]
           description: >-
             The run's scores. Runs from this release on add `text_instances_used`, how many
-            text instances the run trained on (after `max_text_instances`, if set).
+            text instances the run trained on (after `max_text_instances`, if set), and
+            `text_instances_left_out`, how many the cap excluded (0 when it held none back).
         error_message: { type: [string, "null"] }
         status_message:
           type: [string, "null"]

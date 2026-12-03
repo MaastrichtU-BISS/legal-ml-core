@@ -395,10 +395,14 @@ def process_training_task(
             # The worker may write: an imported Dataset gets its tasks here,
             # before its spans are read.
             ensure_dataset_tasks(dataset)
-            examples = _capped(ner_examples(dataset), task_info)
+            examples = ner_examples(dataset)
+            capped = _capped(examples, task_info)
+            left_out, examples = len(examples) - len(capped), capped
             texts, labels, label_names = None, None, None
         elif seq2seq_task:
-            examples = _capped(summarization_examples(task_info["dataset_path"], dataset), task_info)
+            examples = summarization_examples(task_info["dataset_path"], dataset)
+            capped = _capped(examples, task_info)
+            left_out, examples = len(examples) - len(capped), capped
             texts, labels, label_names = None, None, None
         else:
             df = pd.read_csv(task_info["dataset_path"])
@@ -409,7 +413,8 @@ def process_training_task(
                 if task_info["task_type"] in SINGLE_LABEL_TYPES and len(df.columns) > 1
                 else None
             )
-            df = _capped(df, task_info, label_column)
+            capped = _capped(df, task_info, label_column)
+            left_out, df = len(df) - len(capped), capped
             texts, labels, label_names = trainer.preprocess_data(
                 df, task_info["task_type"], task_info.get("preprocessing_options", {})
             )
@@ -464,7 +469,11 @@ def process_training_task(
         else:
             raise ValueError(f"Unsupported task type: {task_info['task_type']}")
         checkpoint()
+        # How many text instances the run learned from, and how many its cap
+        # left out (0 when the cap held nothing back), so advice to raise the
+        # cap rests on this run, not on the Dataset's size.
         metrics["text_instances_used"] = len(examples if texts is None else texts)
+        metrics["text_instances_left_out"] = left_out
 
         set_live({"status": "running", "progress": 75})
         reached("training_done")
