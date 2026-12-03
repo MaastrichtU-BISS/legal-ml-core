@@ -882,7 +882,7 @@ QUEUE_CHANGED_MESSAGE = (
 
 
 def _lock_pending_tasks(dataset):
-    """FOR UPDATE (Postgres; SQLite ignores it) on this Dataset's pending, not
+    """FOR NO KEY UPDATE (Postgres; SQLite ignores it) on this Dataset's pending, not
     held-back text instances, held until the request's transaction ends.
 
     A rescore (``process_scoring_task``, the loop's shuffle and first-batch
@@ -978,6 +978,10 @@ def start_annotation(dataset_id):
     # The user saw the provider's allowance in the estimate; Start doesn't ask again.
     tasks, estimate = _estimate(dataset, credential, task_ids, provider_allowance=False)
     if not tasks:
+        # The estimate's text instances were labelled meanwhile: the queue moved
+        # on, so a new estimate may still find some.
+        if prefix is not None:
+            _check_queue_prefix(dataset, prefix, count)
         raise ApiError(400, "There are no pending text instances to annotate.")
     if not estimate["within_budget"]:
         raise ApiError(

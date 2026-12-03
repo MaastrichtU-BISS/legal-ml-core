@@ -55,7 +55,7 @@ While the version is 0.x, minor releases may contain breaking changes.
   in the prefix (else 400) and left out means the whole prefix. An optional
   `queue_count` sends the N the user chose, at least the prefix's length (else
   400): when fewer than N were pending, a text instance pending since makes
-  Start refuse too. Start locks the pending rows (`FOR UPDATE` on Postgres)
+  Start refuse too. Start locks the pending rows (`FOR NO KEY UPDATE` on Postgres)
   before it reads the queue, so a rescore can't commit between the check and
   the enqueue. Without `queue_prefix` Start works as before.
 - `POST /api/llm/datasets/<id>/annotate` (Start) and starting the

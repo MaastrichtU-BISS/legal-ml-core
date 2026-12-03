@@ -1303,6 +1303,24 @@ def test_a_rescore_after_the_estimate_makes_start_refuse(client, app, gated, fak
     assert fake_redis.get(llm_active_job_key(TEST_USER_ID)) is None
 
 
+def test_a_prefix_labelled_meanwhile_asks_for_a_new_estimate(client, app, gated, fake_redis):
+    # The estimate's two were labelled by hand since: others are still pending,
+    # so the queue moved on (409), not "nothing to annotate" (400).
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    prefix = _first_in_queue(task_ids, 2)
+    with app.app_context():
+        for task_id in prefix:
+            db.session.get(AnnotationTask, task_id).status = "annotated"
+        db.session.commit()
+
+    resp = _start_prefix(client, dataset_id, gated, queue_prefix=prefix, task_ids=prefix)
+
+    assert resp.status_code == 409
+    assert resp.get_json()["code"] == "queue_changed"
+    assert fake_redis.llen("llm_queue") == 0
+
+
 def test_start_refuses_when_fewer_are_left_than_the_prefix(client, app, gated, fake_redis):
     dataset_id, task_ids = _scored_dataset(app)
     _ack(client, dataset_id, gated)
