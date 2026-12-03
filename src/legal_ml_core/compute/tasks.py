@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import random
 import time
 from datetime import datetime
 
@@ -10,7 +11,7 @@ import redis as redis_lib
 from flask import current_app
 
 from ..active_learning.scoring import queue_pool_scoring, verify_finished_model
-from ..annotation_format import SPAN_TYPES
+from ..annotation_format import SINGLE_LABEL_TYPES, SPAN_TYPES, label_text
 from ..annotation_queue import (
     apply_saved_annotations,
     ensure_dataset_tasks,
@@ -246,6 +247,47 @@ def _chosen_parameters(task_info, monitoring):
     return parameters
 
 
+def _capped(text_instances, task_info, label_column=None):
+    """At most the Model's `max_text_instances` of these (a DataFrame or a list),
+    picked at random with the run's seed, so the same settings pick the same
+    text instances, and kept in Dataset order. No cap, or one at or above the
+    count, keeps them all (BAIGLE #250).
+
+    With `label_column`, every label keeps one text instance, then a second,
+    before the rest are picked, so a cap does not drop a rare label (two let the
+    split keep one for training and one for testing). A cap below the number of
+    labels keeps that many labels."""
+    parameters = task_info.get("parameters") or {}
+    cap = parameters.get("max_text_instances")
+    if cap is None or len(text_instances) <= cap:
+        return text_instances
+    seed = parameters.get("random_state")
+    if seed is None:
+        seed = task_info.get("random_state")
+    if seed is None:
+        seed = 42
+    if isinstance(text_instances, pd.DataFrame):
+        return _capped_rows(text_instances, cap, seed, label_column)
+    kept = sorted(random.Random(seed).sample(range(len(text_instances)), cap))
+    return [text_instances[i] for i in kept]
+
+
+def _capped_rows(df, cap, seed, label_column):
+    if label_column is None or label_column not in df.columns:
+        return df.sample(n=cap, random_state=seed).sort_index()
+    # Grouped as the trainer reads labels: 1, 1.0 and "1" are one label.
+    labels = df[label_column].map(label_text)
+    shuffled = labels[labels.notna()].sample(frac=1, random_state=seed)
+    # One of every label before a second of any, so a cap smaller than two per
+    # label still keeps as many labels as it can.
+    first = shuffled.groupby(shuffled, sort=False).head(1)
+    rest_of_labels = shuffled.drop(index=first.index)
+    second = rest_of_labels.groupby(rest_of_labels, sort=False).head(1)
+    kept = first.index.append(second.index)[:cap]
+    rest = df.drop(index=kept).sample(n=cap - len(kept), random_state=seed)
+    return pd.concat([df.loc[kept], rest]).sort_index()
+
+
 def process_training_task(
     task_info,
     redis_client,
@@ -354,13 +396,25 @@ def process_training_task(
             # before its spans are read.
             ensure_dataset_tasks(dataset)
             examples = ner_examples(dataset)
+            capped = _capped(examples, task_info)
+            left_out, examples = len(examples) - len(capped), capped
             texts, labels, label_names = None, None, None
         elif seq2seq_task:
             examples = summarization_examples(task_info["dataset_path"], dataset)
+            capped = _capped(examples, task_info)
+            left_out, examples = len(examples) - len(capped), capped
             texts, labels, label_names = None, None, None
         else:
             df = pd.read_csv(task_info["dataset_path"])
             df = apply_saved_annotations(df, dataset)
+            # Label-based tasks read their label from the second column.
+            label_column = (
+                df.columns[1]
+                if task_info["task_type"] in SINGLE_LABEL_TYPES and len(df.columns) > 1
+                else None
+            )
+            capped = _capped(df, task_info, label_column)
+            left_out, df = len(df) - len(capped), capped
             texts, labels, label_names = trainer.preprocess_data(
                 df, task_info["task_type"], task_info.get("preprocessing_options", {})
             )
@@ -415,6 +469,11 @@ def process_training_task(
         else:
             raise ValueError(f"Unsupported task type: {task_info['task_type']}")
         checkpoint()
+        # How many text instances the run learned from, and how many its cap
+        # left out (0 when the cap held nothing back), so advice to raise the
+        # cap rests on this run, not on the Dataset's size.
+        metrics["text_instances_used"] = len(examples if texts is None else texts)
+        metrics["text_instances_left_out"] = left_out
 
         set_live({"status": "running", "progress": 75})
         reached("training_done")
@@ -489,7 +548,8 @@ def process_training_task(
         else:
             # Persist the reason so the UI can explain the failure instead of
             # showing a generic "Training failed".
-            error_message = str(e)
+            # A bare MemoryError has no text: its name still says what happened.
+            error_message = str(e) or type(e).__name__
             logger.warning("training job %s failed: %s", job_id, e, exc_info=True)
         # Guarded like the success write: a job that went terminal meanwhile
         # (e.g. cancelled by /stop) keeps its state.

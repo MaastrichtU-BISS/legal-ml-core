@@ -550,9 +550,10 @@ paths:
                 model_type: { type: string, examples: [svm, random_forest, legalbert, legalbert_ner, distilbert_ner, t5_small, kmeans, lda] }
                 parameters:
                   type: object
-                  description: The model's settings, by catalogue name, plus an optional `monitoring`.
+                  description: The model's settings, by catalogue name, plus an optional `monitoring` and `max_text_instances`.
                   properties:
                     monitoring: { $ref: "#/components/schemas/Monitoring" }
+                    max_text_instances: { $ref: "#/components/schemas/MaxTextInstances" }
                 project_id: { type: string }
       responses:
         "201":
@@ -630,9 +631,10 @@ paths:
                 name: { type: string }
                 parameters:
                   type: object
-                  description: The model's settings, by catalogue name, plus an optional `monitoring`.
+                  description: The model's settings, by catalogue name, plus an optional `monitoring` and `max_text_instances`.
                   properties:
                     monitoring: { $ref: "#/components/schemas/Monitoring" }
+                    max_text_instances: { $ref: "#/components/schemas/MaxTextInstances" }
       responses:
         "200":
           description: Updated model
@@ -2482,7 +2484,12 @@ components:
             The model's parameters when the run started, catalogue defaults filled in; null
             for older runs. Runs from this release on add `monitoring`, the monitoring the
             run used, with the host's and the package's defaults filled in.
-        metrics: { type: [object, "null"] }
+        metrics:
+          type: [object, "null"]
+          description: >-
+            The run's scores. Runs from this release on add `text_instances_used`, how many
+            text instances the run trained on (after `max_text_instances`, if set), and
+            `text_instances_left_out`, how many the cap excluded (0 when it held none back).
         error_message: { type: [string, "null"] }
         status_message:
           type: [string, "null"]
@@ -2511,6 +2518,16 @@ components:
         created_at: { type: string, format: date-time }
         started_at: { type: [string, "null"], format: date-time }
         completed_at: { type: [string, "null"], format: date-time }
+    MaxTextInstances:
+      type: [integer, "null"]
+      minimum: 10
+      maximum: 1000000
+      description: >-
+        "Text instances to train on": at most this many of the Dataset's text instances
+        go into a run, picked at random with the run's `random_state` (default 42), so the
+        same settings pick the same ones. Null or left out uses them all, as does a value
+        above the Dataset's size. Any other value is refused with a 400 whose `field` is
+        `max_text_instances`.
     Monitoring:
       type: object
       additionalProperties: false

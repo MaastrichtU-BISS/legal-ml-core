@@ -843,7 +843,11 @@ def effective_parameters(model_type, parameters):
     few settings and the form's full copy of the same choices count as equal."""
     category = model_category_for(model_type)
     fields = AVAILABLE_MODELS[category][model_type]["parameters"] if category else {}
-    return {name: field["default"] for name, field in fields.items()} | dict(parameters or {})
+    chosen = {name: field["default"] for name, field in fields.items()} | dict(parameters or {})
+    # No text instance cap, saved as null or left out, is one setting (BAIGLE #250).
+    if chosen.get("max_text_instances", 0) is None:
+        del chosen["max_text_instances"]
+    return chosen
 
 
 def _label_count(dataset):
@@ -893,6 +897,25 @@ def _field_refusal(name, value, field):
     return None
 
 
+# A Model's cap on the text instances a run trains on (BAIGLE #250). Not a
+# catalogue entry: every model type takes it, next to `monitoring`.
+TEXT_INSTANCE_CAP = {"label": "Text instances to train on", "min": 10, "max": 1_000_000}
+
+
+def text_instance_cap_refusal(value):
+    """Why `max_text_instances` cannot be used, or None. None means no cap."""
+    if value is None:
+        return None
+    label = TEXT_INSTANCE_CAP["label"]
+    if isinstance(value, bool) or not isinstance(value, int):
+        error = f"{label} must be a whole number."
+    elif not TEXT_INSTANCE_CAP["min"] <= value <= TEXT_INSTANCE_CAP["max"]:
+        error = f"{label} must be between {TEXT_INSTANCE_CAP['min']} and {TEXT_INSTANCE_CAP['max']}."
+    else:
+        return None
+    return {"error": error, "field": "max_text_instances"}
+
+
 def parameter_refusal(model_type, parameters, dataset=None):
     """Why these parameters cannot train this model type, or None, as the body of
     a 400: `error` in words, and `field` for the parameter to change when one is
@@ -905,6 +928,9 @@ def parameter_refusal(model_type, parameters, dataset=None):
         refusal = monitoring_refusal(parameters["monitoring"])
         if refusal:
             return refusal
+    refusal = text_instance_cap_refusal(parameters.get("max_text_instances"))
+    if refusal:
+        return refusal
 
     info = AVAILABLE_MODELS[model_category_for(model_type)][model_type]
     fields = info["parameters"]
@@ -917,8 +943,20 @@ def parameter_refusal(model_type, parameters, dataset=None):
     chosen = effective_parameters(model_type, parameters)
 
     if dataset is not None:
+        # A run trains on at most `max_text_instances` text instances, so a
+        # count kept within the rows is kept within that cap too (BAIGLE #250).
+        cap = parameters.get("max_text_instances")
+        capped = cap is not None and cap < dataset.row_count
         for name, field in fields.items():
-            if field.get("at_most_rows") and chosen[name] > dataset.row_count:
+            if not field.get("at_most_rows"):
+                continue
+            if capped and chosen[name] > cap:
+                return {
+                    "error": f"{field['label']} cannot be more than the {cap} text instances "
+                    f"set in {TEXT_INSTANCE_CAP['label']}.",
+                    "field": name,
+                }
+            if chosen[name] > dataset.row_count:
                 rows = "1 row" if dataset.row_count == 1 else f"{dataset.row_count} rows"
                 return {"error": f"{field['label']} cannot be more than the {rows} in this Dataset.", "field": name}
 

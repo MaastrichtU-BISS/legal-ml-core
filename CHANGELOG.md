@@ -8,6 +8,24 @@ While the version is 0.x, minor releases may contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- A Model can cap how many text instances a training run uses (BAIGLE #250):
+  `parameters.max_text_instances`, a whole number from 10 to 1000000, labelled
+  "Text instances to train on". Left out or null, a run uses every text
+  instance, as before; above the Dataset's size, it uses them all. The worker
+  picks them at random with the run's `random_state` (default 42), so the same
+  settings pick the same text instances, for every task type (rows, entity
+  spans and summaries). Any other value is refused with a 400 whose `field` is
+  `max_text_instances`. Every run's metrics now include `text_instances_used`
+  and `text_instances_left_out` (how many the cap excluded, 0 when none).
+  For a label-based task every label keeps one text instance, then a second,
+  before the rest are picked, so a cap does not drop a rare label (a cap below
+  the number of labels keeps that many). A cluster count above the cap is
+  refused, and a cap saved as null is the same setting as none.
+- A failed run whose error has no text (a bare `MemoryError`) records the
+  error's name, so the app can still say why it failed.
+
 ### Changed
 
 - Messages the annotation screens show say "text instance" where they said
