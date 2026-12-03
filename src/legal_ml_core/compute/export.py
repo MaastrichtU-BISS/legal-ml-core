@@ -203,7 +203,7 @@ def process_export_task(task_info, model_storage_path):
     differing = sum(ours != theirs for ours, theirs in zip(exported, platform_labels))
     ok = bool(texts) and differing == 0 and len(exported) == len(platform_labels)
     detail = (
-        f"Predictions match on {len(texts)} items."
+        f"Predictions match on {len(texts)} text instance{'' if len(texts) == 1 else 's'}."
         if ok
         else f"{differing} of {len(texts)} predictions differ between the exported Model and the platform's."
     )

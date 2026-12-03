@@ -101,7 +101,7 @@ def test_after_labelling_refuses_to_drop_a_used_label(client, auth_headers, app)
 
     response = _put(client, auth_headers, dataset_id, {"labels": ["Permission", "Prohibition"]})
 
-    assert _error(response) == "'Obligation' is already used on labelled items, so it can't be renamed or removed."
+    assert _error(response) == "'Obligation' is already used on labelled text instances, so it can't be renamed or removed."
     with app.app_context():
         assert db.session.get(Dataset, dataset_id).labels == ["Obligation", "Permission"]
 
@@ -111,7 +111,7 @@ def test_after_labelling_refuses_a_rename_even_of_case(client, auth_headers, app
 
     response = _put(client, auth_headers, dataset_id, {"labels": ["obligation", "Permission"]})
 
-    assert _error(response) == "'Obligation' is already used on labelled items, so it can't be renamed or removed."
+    assert _error(response) == "'Obligation' is already used on labelled text instances, so it can't be renamed or removed."
 
 
 def test_labels_typed_before_any_list_must_be_kept(client, auth_headers, app):
@@ -120,7 +120,7 @@ def test_labels_typed_before_any_list_must_be_kept(client, auth_headers, app):
     refused = _put(client, auth_headers, dataset_id, {"labels": ["Obligation", "Permission"]})
     accepted = _put(client, auth_headers, dataset_id, {"labels": ["Duty", "Permission"]})
 
-    assert _error(refused) == "'Duty' is already used on labelled items, so it can't be renamed or removed."
+    assert _error(refused) == "'Duty' is already used on labelled text instances, so it can't be renamed or removed."
     assert accepted.status_code == 200
 
 

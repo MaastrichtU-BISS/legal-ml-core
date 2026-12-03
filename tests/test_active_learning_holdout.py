@@ -209,7 +209,7 @@ def test_checking_with_too_few_holdout_labels_is_refused(client, auth_headers, a
     resp = client.post(f"/api/active-learning/datasets/{dataset_id}/verify", headers=auth_headers)
 
     assert resp.status_code == 409
-    assert resp.get_json()["error"] == "Label 1 more held-back item before checking the score."
+    assert resp.get_json()["error"] == "Label 1 more held-back text instance before checking the score."
     assert fake_redis.llen("scoring_queue") == 0
 
 

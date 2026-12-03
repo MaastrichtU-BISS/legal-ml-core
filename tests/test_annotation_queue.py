@@ -89,7 +89,7 @@ def test_a_fully_labelled_dataset_is_all_annotated_with_its_file_labels(client, 
 
     assert body["task"] is None
     assert body["stats"] == {"total": 2, "annotated": 2, "percentage": 100}
-    assert body["message"] == "All items annotated"
+    assert body["message"] == "All text instances annotated"
     tasks = _tasks(client, auth_headers)
     assert [(t["annotation_label"], t["label_source"], t["file_label"]) for t in tasks] == [
         ("x", "file", "x"),

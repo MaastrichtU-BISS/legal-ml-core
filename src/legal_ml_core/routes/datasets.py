@@ -547,7 +547,7 @@ def set_label_set(dataset_id):
     missing = sorted(_used_labels(dataset.id) - set(names))
     if missing:
         return (
-            jsonify({"error": f"'{missing[0]}' is already used on labelled items, so it can't be renamed or removed."}),
+            jsonify({"error": f"'{missing[0]}' is already used on labelled text instances, so it can't be renamed or removed."}),
             400,
         )
     dataset.labels = names
