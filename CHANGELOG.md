@@ -28,7 +28,9 @@ While the version is 0.x, minor releases may contain breaking changes.
   instances could still add to `checked`, the pending ones not held back.
   Skipped text instances aren't served again, so they aren't counted. It is
   there before any suggestion too, so the app can say when fewer text
-  instances are left than the agreement check needs.
+  instances are left than the agreement check needs. `checkable`, `checked`
+  and `agreed` are read in one statement, so a confirmation landing meanwhile
+  isn't counted in both.
 - A failed run whose error has no text (a bare `MemoryError`) records the
   error's name, so the app can still say why it failed.
 
@@ -50,8 +52,12 @@ While the version is 0.x, minor releases may contain breaking changes.
   then refuses with 409 `queue_changed` ("The text instances still to label
   changed since the cost was worked out. Work it out again.") and claims and
   queues nothing. When the queue still starts with them, `task_ids` must all be
-  in the prefix (else 400) and left out means the whole prefix. Without
-  `queue_prefix` Start works as before.
+  in the prefix (else 400) and left out means the whole prefix. An optional
+  `queue_count` sends the N the user chose, at least the prefix's length (else
+  400): when fewer than N were pending, a text instance pending since makes
+  Start refuse too. Start locks the pending rows (`FOR UPDATE` on Postgres)
+  before it reads the queue, so a rescore can't commit between the check and
+  the enqueue. Without `queue_prefix` Start works as before.
 - `POST /api/llm/datasets/<id>/annotate` (Start) and starting the
   active-learning loop with an LLM seed no longer fail with a 500 on Postgres
   (BAIGLE #241). The host's tables load ids as `uuid.UUID`, which the queue's

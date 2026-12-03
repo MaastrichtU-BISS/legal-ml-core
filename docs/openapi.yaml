@@ -2063,6 +2063,17 @@ paths:
                     `queue_changed` unless the queue still starts with exactly
                     these; `task_ids` must then all be among them, and left out
                     means the whole prefix.
+                queue_count:
+                  type: integer
+                  minimum: 1
+                  description: >-
+                    How many text instances the user chose (N), at least as many
+                    as `queue_prefix` holds: fewer than N may have been pending.
+                    Start refuses with 409 `queue_changed` unless the first
+                    `queue_count` pending text instances are exactly
+                    `queue_prefix`, so one that became pending since is caught.
+                    Left out or null, `queue_prefix`'s length is used; 400 when
+                    smaller than that. Read only with `queue_prefix`.
       description: >-
         Never refused for `over_provider_limit`: that only warns. A job on a
         free model that goes past the provider's daily allowance stops with

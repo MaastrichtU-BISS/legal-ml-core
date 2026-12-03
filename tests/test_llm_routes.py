@@ -13,6 +13,7 @@ import tracemalloc
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
+import sqlalchemy
 import urllib3
 from urllib3.util.connection import allowed_gai_family
 from cryptography.fernet import Fernet
@@ -839,6 +840,30 @@ def test_checkable_leaves_out_held_back_and_skipped_text_instances(client, app, 
     assert _agreement(client, dataset_id, gated)["checkable"] == 3
 
 
+def test_checked_agreed_and_checkable_come_from_one_snapshot(client, app, gated, provider):
+    dataset_id, _ = _check_items(client, app, gated, total=5, checked=3, wrong=1)
+    body = _agreement(client, dataset_id, gated)
+    assert (body["checked"], body["agreed"], body["checkable"]) == (3, 2, 2)
+    assert body["rate"] == 0.6667
+
+    # The latest suggestion, then one statement for the three counts: a
+    # confirmation committing between two reads can't count a text instance twice.
+    statements = []
+
+    def record(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    engine = db.engine
+    sqlalchemy.event.listen(engine, "before_cursor_execute", record)
+    try:
+        with app.app_context():
+            llm_routes._agreement(db.session.get(Dataset, dataset_id))
+    finally:
+        sqlalchemy.event.remove(engine, "before_cursor_execute", record)
+    counts = [sql for sql in statements if "count(" in sql.lower()]
+    assert len(counts) == 1
+
+
 def test_a_new_prompt_starts_agreement_from_zero(client, app, gated, provider):
     dataset_id, task_ids = _check_items(client, app, gated, total=32, checked=30)
     provider.content = json.dumps({"in_scope": True, "reason": "ok"})
@@ -1338,6 +1363,97 @@ def test_a_queue_prefix_must_be_a_non_empty_list(client, app, gated, fake_redis,
     _ack(client, dataset_id, gated)
 
     resp = _start_prefix(client, dataset_id, gated, queue_prefix=prefix)
+
+    assert resp.status_code == 400
+    assert fake_redis.llen("llm_queue") == 0
+
+
+def test_the_prefix_check_locks_the_pending_rows_before_reading_the_queue(
+    client, app, gated, fake_redis, monkeypatch
+):
+    """A rescore can't commit between the check and the enqueue (BAIGLE #258).
+
+    SQLite can't show the blocking, so this checks the lock is taken, on the
+    pending rows without a LIMIT, before the queue order is read.
+    """
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.orm import Query
+
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    calls = []
+    with_for_update = Query.with_for_update
+    pending_tasks = llm_routes._pending_tasks
+
+    def spy_lock(self, *args, **kwargs):
+        locked = with_for_update(self, *args, **kwargs)
+        calls.append(("lock", str(locked.statement.compile(dialect=postgresql.dialect()))))
+        return locked
+
+    def spy_read(dataset, task_ids=None, limit=None):
+        calls.append(("read", limit))
+        return pending_tasks(dataset, task_ids, limit)
+
+    monkeypatch.setattr(Query, "with_for_update", spy_lock)
+    monkeypatch.setattr(llm_routes, "_pending_tasks", spy_read)
+
+    prefix = _first_in_queue(task_ids, 2)
+    assert _start_prefix(client, dataset_id, gated, queue_prefix=prefix).status_code == 202
+
+    assert [kind for kind, _ in calls[:2]] == ["lock", "read"]
+    lock_sql = calls[0][1]
+    assert "FOR UPDATE" in lock_sql
+    assert "LIMIT" not in lock_sql
+    assert "annotation_tasks.status" in lock_sql
+    assert "annotation_tasks.is_holdout" in lock_sql
+    assert calls[1] == ("read", 2)
+
+
+def _only_pending(app, task_ids, rows):
+    with app.app_context():
+        for row, task_id in enumerate(task_ids):
+            if row not in rows:
+                db.session.get(AnnotationTask, task_id).status = "annotated"
+        db.session.commit()
+
+
+def test_queue_count_refuses_when_another_became_pending(client, app, gated, fake_redis):
+    # The user chose 3 when only two were pending; a third is pending again since.
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    _only_pending(app, task_ids, QUEUE_ROWS[:2])
+    prefix = _first_in_queue(task_ids, 2)
+    with app.app_context():
+        db.session.get(AnnotationTask, task_ids[QUEUE_ROWS[2]]).status = "pending"
+        db.session.commit()
+
+    resp = _start_prefix(client, dataset_id, gated, queue_prefix=prefix, queue_count=3)
+
+    assert resp.status_code == 409
+    assert resp.get_json()["code"] == "queue_changed"
+    assert fake_redis.llen("llm_queue") == 0
+    assert fake_redis.get(llm_active_job_key(TEST_USER_ID)) is None
+
+
+def test_queue_count_above_what_is_pending_still_starts(client, app, gated, fake_redis):
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    _only_pending(app, task_ids, QUEUE_ROWS[:2])
+    prefix = _first_in_queue(task_ids, 2)
+
+    resp = _start_prefix(client, dataset_id, gated, queue_prefix=prefix, queue_count=3)
+
+    assert resp.status_code == 202
+    assert json.loads(fake_redis.lindex("llm_queue", 0))["task_ids"] == prefix
+
+
+@pytest.mark.parametrize("count", [1, 0, True, "3", 2.5])
+def test_a_queue_count_must_cover_the_prefix(client, app, gated, fake_redis, count):
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    prefix = _first_in_queue(task_ids, 2)
+
+    resp = _start_prefix(client, dataset_id, gated, queue_prefix=prefix, queue_count=count)
 
     assert resp.status_code == 400
     assert fake_redis.llen("llm_queue") == 0
