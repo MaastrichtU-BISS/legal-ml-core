@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import random
 import time
 from datetime import datetime
 
@@ -246,6 +247,21 @@ def _chosen_parameters(task_info, monitoring):
     return parameters
 
 
+def _capped(text_instances, task_info):
+    """At most the Model's `max_text_instances` of these (a DataFrame or a list),
+    picked at random with the run's seed, so the same settings pick the same
+    text instances, and kept in Dataset order. No cap, or one at or above the
+    count, keeps them all (BAIGLE #250)."""
+    cap = (task_info.get("parameters") or {}).get("max_text_instances")
+    if cap is None or len(text_instances) <= cap:
+        return text_instances
+    seed = (task_info.get("parameters") or {}).get("random_state", task_info.get("random_state", 42))
+    if isinstance(text_instances, pd.DataFrame):
+        return text_instances.sample(n=cap, random_state=seed).sort_index()
+    kept = sorted(random.Random(seed).sample(range(len(text_instances)), cap))
+    return [text_instances[i] for i in kept]
+
+
 def process_training_task(
     task_info,
     redis_client,
@@ -353,14 +369,14 @@ def process_training_task(
             # The worker may write: an imported Dataset gets its tasks here,
             # before its spans are read.
             ensure_dataset_tasks(dataset)
-            examples = ner_examples(dataset)
+            examples = _capped(ner_examples(dataset), task_info)
             texts, labels, label_names = None, None, None
         elif seq2seq_task:
-            examples = summarization_examples(task_info["dataset_path"], dataset)
+            examples = _capped(summarization_examples(task_info["dataset_path"], dataset), task_info)
             texts, labels, label_names = None, None, None
         else:
             df = pd.read_csv(task_info["dataset_path"])
-            df = apply_saved_annotations(df, dataset)
+            df = _capped(apply_saved_annotations(df, dataset), task_info)
             texts, labels, label_names = trainer.preprocess_data(
                 df, task_info["task_type"], task_info.get("preprocessing_options", {})
             )
@@ -415,6 +431,7 @@ def process_training_task(
         else:
             raise ValueError(f"Unsupported task type: {task_info['task_type']}")
         checkpoint()
+        metrics["text_instances_used"] = len(examples if texts is None else texts)
 
         set_live({"status": "running", "progress": 75})
         reached("training_done")

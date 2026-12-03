@@ -893,6 +893,25 @@ def _field_refusal(name, value, field):
     return None
 
 
+# A Model's cap on the text instances a run trains on (BAIGLE #250). Not a
+# catalogue entry: every model type takes it, next to `monitoring`.
+TEXT_INSTANCE_CAP = {"label": "Text instances to train on", "min": 10, "max": 1_000_000}
+
+
+def text_instance_cap_refusal(value):
+    """Why `max_text_instances` cannot be used, or None. None means no cap."""
+    if value is None:
+        return None
+    label = TEXT_INSTANCE_CAP["label"]
+    if isinstance(value, bool) or not isinstance(value, int):
+        error = f"{label} must be a whole number."
+    elif not TEXT_INSTANCE_CAP["min"] <= value <= TEXT_INSTANCE_CAP["max"]:
+        error = f"{label} must be between {TEXT_INSTANCE_CAP['min']} and {TEXT_INSTANCE_CAP['max']}."
+    else:
+        return None
+    return {"error": error, "field": "max_text_instances"}
+
+
 def parameter_refusal(model_type, parameters, dataset=None):
     """Why these parameters cannot train this model type, or None, as the body of
     a 400: `error` in words, and `field` for the parameter to change when one is
@@ -905,6 +924,9 @@ def parameter_refusal(model_type, parameters, dataset=None):
         refusal = monitoring_refusal(parameters["monitoring"])
         if refusal:
             return refusal
+    refusal = text_instance_cap_refusal(parameters.get("max_text_instances"))
+    if refusal:
+        return refusal
 
     info = AVAILABLE_MODELS[model_category_for(model_type)][model_type]
     fields = info["parameters"]
