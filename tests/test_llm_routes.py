@@ -1374,7 +1374,8 @@ def test_the_prefix_check_locks_the_pending_rows_before_reading_the_queue(
     """A rescore can't commit between the check and the enqueue (BAIGLE #258).
 
     SQLite can't show the blocking, so this checks the lock is taken, on the
-    pending rows without a LIMIT, before the queue order is read.
+    pending rows without a LIMIT, before the queue order is read, and only after
+    the estimate (whose usage meter may be an HTTP call) has read its tasks.
     """
     from sqlalchemy.dialects import postgresql
     from sqlalchemy.orm import Query
@@ -1400,13 +1401,15 @@ def test_the_prefix_check_locks_the_pending_rows_before_reading_the_queue(
     prefix = _first_in_queue(task_ids, 2)
     assert _start_prefix(client, dataset_id, gated, queue_prefix=prefix).status_code == 202
 
-    assert [kind for kind, _ in calls[:2]] == ["lock", "read"]
-    lock_sql = calls[0][1]
-    assert "FOR UPDATE" in lock_sql
+    # The estimate reads its tasks first; then the lock, then the queue order.
+    lock = [kind for kind, _ in calls].index("lock")
+    assert ("read", None) in calls[:lock]
+    lock_sql = calls[lock][1]
+    assert "FOR NO KEY UPDATE" in lock_sql
     assert "LIMIT" not in lock_sql
     assert "annotation_tasks.status" in lock_sql
     assert "annotation_tasks.is_holdout" in lock_sql
-    assert calls[1] == ("read", 2)
+    assert calls[lock + 1] == ("read", 2)
 
 
 def _only_pending(app, task_ids, rows):
@@ -1447,7 +1450,7 @@ def test_queue_count_above_what_is_pending_still_starts(client, app, gated, fake
     assert json.loads(fake_redis.lindex("llm_queue", 0))["task_ids"] == prefix
 
 
-@pytest.mark.parametrize("count", [1, 0, True, "3", 2.5])
+@pytest.mark.parametrize("count", [1, 0, True, "3", 2.5, 10**20])
 def test_a_queue_count_must_cover_the_prefix(client, app, gated, fake_redis, count):
     dataset_id, task_ids = _scored_dataset(app)
     _ack(client, dataset_id, gated)

@@ -897,51 +897,71 @@ def _lock_pending_tasks(dataset):
         AnnotationTask.query.with_entities(AnnotationTask.id)
         .filter(*_pending_filters(dataset))
         .order_by(AnnotationTask.id)
-        .with_for_update()
+        # FOR NO KEY UPDATE: still conflicts with the score and status UPDATEs
+        # of a rescore or a label, but lets a suggestion's foreign-key INSERT
+        # (the worker, Try it) go on.
+        .with_for_update(key_share=True)
         .all()
     )
 
 
-def _task_ids_within_prefix(dataset, data):
-    """The ids Start labels, checked against the queue the estimate read (BAIGLE #258).
+# The most a queue_count may name: a database LIMIT takes a 32-bit integer.
+MAX_QUEUE_COUNT = 2**31 - 1
+
+
+def _queue_scope(data):
+    """The ids Start labels, and the queue prefix to check them against (BAIGLE #258).
 
     ``queue_prefix`` is the first pending, not held-back text instances in
     queue order as the estimate took them, and ``queue_count`` (optional, at
     least as long as the prefix) the N the user chose: fewer than N may have
-    been pending. A rescore since then can put others first, or more may be
-    pending, so Start refuses unless the first ``queue_count`` (else
-    ``len(queue_prefix)``) are still exactly the prefix. Without
-    ``queue_prefix`` the request's ``task_ids`` are used as before.
-
-    The rows stay locked until the caller's transaction ends, after the
-    enqueue: nothing between here and ``lpush`` commits.
+    been pending. Returns ``(task_ids, prefix, count)``; without
+    ``queue_prefix`` the request's ``task_ids`` are used as before and there is
+    nothing to check. Only the request is read here: ``_check_queue_prefix``
+    reads the queue, just before the enqueue.
     """
     prefix = data.get("queue_prefix")
     if prefix is None:
-        return data.get("task_ids")
+        return data.get("task_ids"), None, None
     if not isinstance(prefix, list) or not prefix:
         raise ApiError(400, "queue_prefix must be a non-empty list of task ids.")
     prefix = [str(task_id) for task_id in prefix]
     count = data.get("queue_count")
     if count is None:
         count = len(prefix)
-    if isinstance(count, bool) or not isinstance(count, int) or count < max(1, len(prefix)):
+    if (
+        isinstance(count, bool)
+        or not isinstance(count, int)
+        or not max(1, len(prefix)) <= count <= MAX_QUEUE_COUNT
+    ):
         raise ApiError(
             400, "queue_count must be a whole number no smaller than queue_prefix's length."
         )
-    _lock_pending_tasks(dataset)
-    current = [str(task.id) for task in _pending_tasks(dataset, limit=count)]
-    if current != prefix:
-        raise ApiError(409, QUEUE_CHANGED_MESSAGE, code="queue_changed")
     task_ids = data.get("task_ids")
     if task_ids is None:
-        return prefix
+        return prefix, prefix, count
     if not isinstance(task_ids, list):
         raise ApiError(400, "task_ids must be a list.")
     in_prefix = set(prefix)
     if any(str(task_id) not in in_prefix for task_id in task_ids):
         raise ApiError(400, "task_ids must all be in queue_prefix.")
-    return task_ids
+    return task_ids, prefix, count
+
+
+def _check_queue_prefix(dataset, prefix, count):
+    """Refuses with 409 ``queue_changed`` unless the first ``count`` text
+    instances the queue serves are still exactly ``prefix``: a rescore since the
+    estimate can put others first, or more may be pending.
+
+    Called last before the enqueue, after the estimate and its usage meter (an
+    HTTP call under some hosts), so the rows are locked only for the Redis
+    calls that follow. They stay locked until the caller's transaction ends,
+    after the enqueue: nothing between here and ``lpush`` commits.
+    """
+    _lock_pending_tasks(dataset)
+    current = [str(task.id) for task in _pending_tasks(dataset, limit=count)]
+    if current != prefix:
+        raise ApiError(409, QUEUE_CHANGED_MESSAGE, code="queue_changed")
 
 
 @llm_bp.route("/datasets/<dataset_id>/annotate", methods=["POST"])
@@ -954,7 +974,7 @@ def start_annotation(dataset_id):
         raise ApiError(400, "Review the estimate, then send confirm_estimate: true.")
 
     credential = _ready_credential(dataset)
-    task_ids = _task_ids_within_prefix(dataset, data)
+    task_ids, prefix, count = _queue_scope(data)
     # The user saw the provider's allowance in the estimate; Start doesn't ask again.
     tasks, estimate = _estimate(dataset, credential, task_ids, provider_allowance=False)
     if not tasks:
@@ -967,6 +987,11 @@ def start_annotation(dataset_id):
             byok_available=True,
             estimate=estimate,
         )
+
+    if prefix is not None:
+        # The text instances the estimate read are still the next ones, or a
+        # refusal: checked last, with the rows locked until the enqueue.
+        _check_queue_prefix(dataset, prefix, count)
 
     job_id = str(uuid.uuid4())
     owner_id = _owner()
