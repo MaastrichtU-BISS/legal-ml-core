@@ -49,7 +49,7 @@ def label_from_assignment(task_type, assignment, text, allowed_labels):
         return _single_label(assignment, allowed_labels)
     if task_type in SPAN_TYPES:
         return _entities(assignment, text, allowed_labels)
-    raise AssignmentError(f"A {task_type} Dataset is not annotated item by item.")
+    raise AssignmentError(f"A {task_type} Dataset is not annotated one text instance at a time.")
 
 
 def _check_label(label, allowed_labels):
@@ -63,9 +63,9 @@ def _check_label(label, allowed_labels):
 def _single_label(assignment, allowed_labels):
     tags = assignment["document_annotations"]
     if not tags:
-        raise AssignmentError("Choose a label for this item.")
+        raise AssignmentError("Choose a label for this text instance.")
     if len(tags) > 1:
-        raise AssignmentError("Choose only one label for this item.")
+        raise AssignmentError("Choose only one label for this text instance.")
     return _check_label(tags[0]["label"], allowed_labels)
 
 

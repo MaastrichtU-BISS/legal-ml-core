@@ -53,7 +53,7 @@ def test_a_task_opens_as_a_kit_assignment_with_its_labels_and_level(client, auth
 
     assert resp.status_code == 200
     body = resp.get_json()
-    assert body["document"] == {"name": "Contracts, item 1", "full_text": TEXT}
+    assert body["document"] == {"name": "Contracts, text instance 1", "full_text": TEXT}
     assert body["labels"] == ["Void", "Valid"]
     assert body["annotation_level"] == "document"
     assert body["assignment"]["id"] == task_id

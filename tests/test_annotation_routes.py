@@ -46,7 +46,7 @@ def test_get_next_annotation_task_and_save(client, auth_headers, app):
 
     resp = client.get(f"/api/annotation/projects/{project_id}/queue/next", headers=auth_headers)
     assert resp.get_json()["task"] is None
-    assert "All items annotated" in resp.get_json()["message"]
+    assert "All text instances annotated" in resp.get_json()["message"]
 
 
 def test_skip_annotation(client, auth_headers, app):

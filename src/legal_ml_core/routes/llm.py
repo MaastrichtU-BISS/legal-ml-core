@@ -638,7 +638,7 @@ def confirm_suggestion(suggestion_id):
     suggestion = _owned_suggestion(suggestion_id)
     task = suggestion.task
     if task.is_holdout:
-        raise ApiError(409, "This item is held back to check the Model, so it can't take a suggestion.")
+        raise ApiError(409, "This text instance is held back to check the Model, so it can't take a suggestion.")
     label = _body().get("label", suggestion.label)
     if label not in (task.dataset.labels or []):
         raise ApiError(400, "That label isn't one of this dataset's labels.")
@@ -725,7 +725,7 @@ def bulk_accept(dataset_id):
     if not check["unlocked"]:
         raise ApiError(
             403,
-            f"Bulk accept needs {check['min_sample']} checked items at "
+            f"Bulk accept needs {check['min_sample']} checked text instances at "
             f"{check['threshold']:.0%} agreement.",
             code="agreement_not_met",
             agreement=check,
@@ -856,7 +856,7 @@ def start_annotation(dataset_id):
         dataset, credential, data.get("task_ids"), provider_allowance=False
     )
     if not tasks:
-        raise ApiError(400, "There are no pending items to annotate.")
+        raise ApiError(400, "There are no pending text instances to annotate.")
     if not estimate["within_budget"]:
         raise ApiError(
             429,

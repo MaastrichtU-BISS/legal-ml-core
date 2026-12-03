@@ -86,7 +86,7 @@ def get_next_annotation_task(project_id):
         stats["holdout_remaining"] = holdout_remaining
 
     if not task:
-        message = "All items annotated" if total_tasks else "Nothing to annotate"
+        message = "All text instances annotated" if total_tasks else "Nothing to annotate"
         return jsonify({"success": True, "task": None, "stats": stats, "message": message}), 200
 
     return jsonify({
@@ -251,7 +251,7 @@ def get_assignment(task_id):
         return error
     return jsonify({
         "success": True,
-        "document": {"name": f"{dataset.name}, item {task.item_index + 1}", "full_text": task.text},
+        "document": {"name": f"{dataset.name}, text instance {task.item_index + 1}", "full_text": task.text},
         "assignment": assignment_from_task(task, dataset),
         # Where the label came from, and what the file said: its label, or for
         # NER the entity types to mark, shown as a hint (#147).

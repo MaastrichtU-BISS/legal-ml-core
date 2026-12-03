@@ -115,7 +115,7 @@ def settings():
 
 def _checked_strategy(strategy):
     if strategy not in allowed_strategies():
-        raise LoopError("That way of choosing items is not available here.")
+        raise LoopError("That way of choosing text instances is not available here.")
     return strategy
 
 
@@ -637,9 +637,9 @@ def request_verification(dataset):
         raise LoopError("Train a Model before checking its score.", 409)
     missing = _holdout_needed(config) - _holdout_labelled(config)
     if not config.holdout_indices:
-        raise LoopError("This Dataset has no held-back items.", 409)
+        raise LoopError("This Dataset has no held-back text instances.", 409)
     if missing > 0:
-        item = "item" if missing == 1 else "items"
+        item = "text instance" if missing == 1 else "text instances"
         raise LoopError(f"Label {missing} more held-back {item} before checking the score.", 409)
 
     message = {"action": "verify", "dataset_id": str(dataset.id), "model_id": str(model.id)}
