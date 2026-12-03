@@ -23,6 +23,14 @@ While the version is 0.x, minor releases may contain breaking changes.
   before the rest are picked, so a cap does not drop a rare label (a cap below
   the number of labels keeps that many). A cluster count above the cap is
   refused, and a cap saved as null is the same setting as none.
+- `GET /api/llm/datasets/<id>/agreement` (and the `agreement` in
+  bulk-accept's answers) has `checkable` (BAIGLE #267): how many text
+  instances could still add to `checked`, the pending ones not held back.
+  Skipped text instances aren't served again, so they aren't counted. It is
+  there before any suggestion too, so the app can say when fewer text
+  instances are left than the agreement check needs. `checkable`, `checked`
+  and `agreed` are read in one statement, so a confirmation landing meanwhile
+  isn't counted in both.
 - A failed run whose error has no text (a bare `MemoryError`) records the
   error's name, so the app can still say why it failed.
 
@@ -37,6 +45,19 @@ While the version is 0.x, minor releases may contain breaking changes.
 
 ### Fixed
 
+- `POST /api/llm/datasets/<id>/annotate` (Start) takes an optional
+  `queue_prefix` (BAIGLE #258): the first N pending, not held-back text
+  instances in queue order as the estimate took them. A rescore that lands
+  between the estimate and Start can put other text instances first; Start
+  then refuses with 409 `queue_changed` ("The text instances still to label
+  changed since the cost was worked out. Work it out again.") and claims and
+  queues nothing. When the queue still starts with them, `task_ids` must all be
+  in the prefix (else 400) and left out means the whole prefix. An optional
+  `queue_count` sends the N the user chose, at least the prefix's length (else
+  400): when fewer than N were pending, a text instance pending since makes
+  Start refuse too. Start locks the pending rows (`FOR NO KEY UPDATE` on Postgres)
+  before it reads the queue, so a rescore can't commit between the check and
+  the enqueue. Without `queue_prefix` Start works as before.
 - `POST /api/llm/datasets/<id>/annotate` (Start) and starting the
   active-learning loop with an LLM seed no longer fail with a 500 on Postgres
   (BAIGLE #241). The host's tables load ids as `uuid.UUID`, which the queue's

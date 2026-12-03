@@ -13,6 +13,7 @@ import tracemalloc
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
+import sqlalchemy
 import urllib3
 from urllib3.util.connection import allowed_gai_family
 from cryptography.fernet import Fernet
@@ -805,6 +806,64 @@ def test_bulk_accept_marks_provenance(client, app, gated, provider):
     assert suggestion.bulk_agreement["rate"] == 0.9
 
 
+def _agreement(client, dataset_id, headers):
+    return client.get(f"/api/llm/datasets/{dataset_id}/agreement", headers=headers).get_json()
+
+
+def test_checkable_counts_pending_text_instances_before_any_suggestion(client, app, gated):
+    dataset_id, _ = _dataset(app, tasks=4)
+    body = _agreement(client, dataset_id, gated)
+    assert body["model"] is None
+    assert body["checkable"] == 4
+
+
+def test_checkable_drops_when_one_is_confirmed(client, app, gated, provider):
+    dataset_id, task_ids = _dataset(app, tasks=4)
+    _ack(client, dataset_id, gated)
+    _suggest(client, dataset_id, task_ids, gated)
+    assert _agreement(client, dataset_id, gated)["checkable"] == 4
+
+    suggestion = LLMSuggestion.query.filter_by(task_id=task_ids[0]).one()
+    client.post(f"/api/llm/suggestions/{suggestion.id}/confirm", json={}, headers=gated)
+
+    body = _agreement(client, dataset_id, gated)
+    assert body["checked"] == 1
+    assert body["checkable"] == 3
+
+
+def test_checkable_leaves_out_held_back_and_skipped_text_instances(client, app, gated):
+    dataset_id, task_ids = _dataset(app, tasks=5)
+    with app.app_context():
+        db.session.get(AnnotationTask, task_ids[0]).is_holdout = True
+        db.session.get(AnnotationTask, task_ids[1]).status = "skipped"
+        db.session.commit()
+    assert _agreement(client, dataset_id, gated)["checkable"] == 3
+
+
+def test_checked_agreed_and_checkable_come_from_one_snapshot(client, app, gated, provider):
+    dataset_id, _ = _check_items(client, app, gated, total=5, checked=3, wrong=1)
+    body = _agreement(client, dataset_id, gated)
+    assert (body["checked"], body["agreed"], body["checkable"]) == (3, 2, 2)
+    assert body["rate"] == 0.6667
+
+    # The latest suggestion, then one statement for the three counts: a
+    # confirmation committing between two reads can't count a text instance twice.
+    statements = []
+
+    def record(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    engine = db.engine
+    sqlalchemy.event.listen(engine, "before_cursor_execute", record)
+    try:
+        with app.app_context():
+            llm_routes._agreement(db.session.get(Dataset, dataset_id))
+    finally:
+        sqlalchemy.event.remove(engine, "before_cursor_execute", record)
+    counts = [sql for sql in statements if "count(" in sql.lower()]
+    assert len(counts) == 1
+
+
 def test_a_new_prompt_starts_agreement_from_zero(client, app, gated, provider):
     dataset_id, task_ids = _check_items(client, app, gated, total=32, checked=30)
     provider.content = json.dumps({"in_scope": True, "reason": "ok"})
@@ -1207,6 +1266,218 @@ def test_start_queues_the_sample_in_the_order_the_queue_serves_it(client, app, g
     assert resp.status_code == 202
     job = json.loads(fake_redis.lindex("llm_queue", 0))
     assert job["task_ids"] == [str(task_ids[row]) for row in QUEUE_ROWS] == _walk_queue(client, gated)
+
+
+# Start checks the queue the estimate read (BAIGLE #258): a rescore between the
+# estimate and Start can put other text instances first.
+
+
+def _start_prefix(client, dataset_id, headers, **body):
+    return client.post(
+        f"/api/llm/datasets/{dataset_id}/annotate",
+        json={"confirm_estimate": True, **body},
+        headers=headers,
+    )
+
+
+def _first_in_queue(task_ids, n):
+    return [str(task_ids[row]) for row in QUEUE_ROWS[:n]]
+
+
+def test_a_rescore_after_the_estimate_makes_start_refuse(client, app, gated, fake_redis):
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    prefix = _first_in_queue(task_ids, 2)
+    with app.app_context():
+        # The rescore: a third text instance moves ahead of the estimate's two.
+        db.session.get(AnnotationTask, task_ids[QUEUE_ROWS[2]]).score = 0.95
+        db.session.commit()
+
+    resp = _start_prefix(client, dataset_id, gated, queue_prefix=prefix, task_ids=prefix)
+
+    assert resp.status_code == 409
+    body = resp.get_json()
+    assert body["code"] == "queue_changed"
+    assert body["error"] == llm_routes.QUEUE_CHANGED_MESSAGE
+    assert fake_redis.llen("llm_queue") == 0
+    assert fake_redis.get(llm_active_job_key(TEST_USER_ID)) is None
+
+
+def test_a_prefix_labelled_meanwhile_asks_for_a_new_estimate(client, app, gated, fake_redis):
+    # The estimate's two were labelled by hand since: others are still pending,
+    # so the queue moved on (409), not "nothing to annotate" (400).
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    prefix = _first_in_queue(task_ids, 2)
+    with app.app_context():
+        for task_id in prefix:
+            db.session.get(AnnotationTask, task_id).status = "annotated"
+        db.session.commit()
+
+    resp = _start_prefix(client, dataset_id, gated, queue_prefix=prefix, task_ids=prefix)
+
+    assert resp.status_code == 409
+    assert resp.get_json()["code"] == "queue_changed"
+    assert fake_redis.llen("llm_queue") == 0
+
+
+def test_start_refuses_when_fewer_are_left_than_the_prefix(client, app, gated, fake_redis):
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    prefix = _first_in_queue(task_ids, len(QUEUE_ROWS))
+    with app.app_context():
+        db.session.get(AnnotationTask, task_ids[QUEUE_ROWS[-1]]).status = "annotated"
+        db.session.commit()
+
+    resp = _start_prefix(client, dataset_id, gated, queue_prefix=prefix)
+
+    assert resp.status_code == 409
+    assert resp.get_json()["code"] == "queue_changed"
+    assert fake_redis.llen("llm_queue") == 0
+
+
+def test_a_matching_prefix_queues_only_the_task_ids_sent(client, app, gated, fake_redis):
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    prefix = _first_in_queue(task_ids, 3)
+    # The second was already answered by the AI, so the estimate left it out.
+    sent = [prefix[0], prefix[2]]
+
+    resp = _start_prefix(client, dataset_id, gated, queue_prefix=prefix, task_ids=sent)
+
+    assert resp.status_code == 202
+    assert resp.get_json()["estimate"]["tasks"] == 2
+    job = json.loads(fake_redis.lindex("llm_queue", 0))
+    assert job["task_ids"] == sent
+
+
+def test_a_prefix_without_task_ids_queues_the_whole_prefix(client, app, gated, fake_redis):
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    prefix = _first_in_queue(task_ids, 3)
+
+    assert _start_prefix(client, dataset_id, gated, queue_prefix=prefix).status_code == 202
+    assert json.loads(fake_redis.lindex("llm_queue", 0))["task_ids"] == prefix
+
+
+def test_task_ids_outside_the_prefix_are_refused(client, app, gated, fake_redis):
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    prefix = _first_in_queue(task_ids, 2)
+    outside = str(task_ids[QUEUE_ROWS[3]])
+
+    resp = _start_prefix(
+        client, dataset_id, gated, queue_prefix=prefix, task_ids=[prefix[0], outside]
+    )
+
+    assert resp.status_code == 400
+    assert fake_redis.llen("llm_queue") == 0
+    assert fake_redis.get(llm_active_job_key(TEST_USER_ID)) is None
+
+
+@pytest.mark.parametrize("prefix", [[], "abc", {"a": 1}])
+def test_a_queue_prefix_must_be_a_non_empty_list(client, app, gated, fake_redis, prefix):
+    dataset_id, _ = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+
+    resp = _start_prefix(client, dataset_id, gated, queue_prefix=prefix)
+
+    assert resp.status_code == 400
+    assert fake_redis.llen("llm_queue") == 0
+
+
+def test_the_prefix_check_locks_the_pending_rows_before_reading_the_queue(
+    client, app, gated, fake_redis, monkeypatch
+):
+    """A rescore can't commit between the check and the enqueue (BAIGLE #258).
+
+    SQLite can't show the blocking, so this checks the lock is taken, on the
+    pending rows without a LIMIT, before the queue order is read, and only after
+    the estimate (whose usage meter may be an HTTP call) has read its tasks.
+    """
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.orm import Query
+
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    calls = []
+    with_for_update = Query.with_for_update
+    pending_tasks = llm_routes._pending_tasks
+
+    def spy_lock(self, *args, **kwargs):
+        locked = with_for_update(self, *args, **kwargs)
+        calls.append(("lock", str(locked.statement.compile(dialect=postgresql.dialect()))))
+        return locked
+
+    def spy_read(dataset, task_ids=None, limit=None):
+        calls.append(("read", limit))
+        return pending_tasks(dataset, task_ids, limit)
+
+    monkeypatch.setattr(Query, "with_for_update", spy_lock)
+    monkeypatch.setattr(llm_routes, "_pending_tasks", spy_read)
+
+    prefix = _first_in_queue(task_ids, 2)
+    assert _start_prefix(client, dataset_id, gated, queue_prefix=prefix).status_code == 202
+
+    # The estimate reads its tasks first; then the lock, then the queue order.
+    lock = [kind for kind, _ in calls].index("lock")
+    assert ("read", None) in calls[:lock]
+    lock_sql = calls[lock][1]
+    assert "FOR NO KEY UPDATE" in lock_sql
+    assert "LIMIT" not in lock_sql
+    assert "annotation_tasks.status" in lock_sql
+    assert "annotation_tasks.is_holdout" in lock_sql
+    assert calls[lock + 1] == ("read", 2)
+
+
+def _only_pending(app, task_ids, rows):
+    with app.app_context():
+        for row, task_id in enumerate(task_ids):
+            if row not in rows:
+                db.session.get(AnnotationTask, task_id).status = "annotated"
+        db.session.commit()
+
+
+def test_queue_count_refuses_when_another_became_pending(client, app, gated, fake_redis):
+    # The user chose 3 when only two were pending; a third is pending again since.
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    _only_pending(app, task_ids, QUEUE_ROWS[:2])
+    prefix = _first_in_queue(task_ids, 2)
+    with app.app_context():
+        db.session.get(AnnotationTask, task_ids[QUEUE_ROWS[2]]).status = "pending"
+        db.session.commit()
+
+    resp = _start_prefix(client, dataset_id, gated, queue_prefix=prefix, queue_count=3)
+
+    assert resp.status_code == 409
+    assert resp.get_json()["code"] == "queue_changed"
+    assert fake_redis.llen("llm_queue") == 0
+    assert fake_redis.get(llm_active_job_key(TEST_USER_ID)) is None
+
+
+def test_queue_count_above_what_is_pending_still_starts(client, app, gated, fake_redis):
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    _only_pending(app, task_ids, QUEUE_ROWS[:2])
+    prefix = _first_in_queue(task_ids, 2)
+
+    resp = _start_prefix(client, dataset_id, gated, queue_prefix=prefix, queue_count=3)
+
+    assert resp.status_code == 202
+    assert json.loads(fake_redis.lindex("llm_queue", 0))["task_ids"] == prefix
+
+
+@pytest.mark.parametrize("count", [1, 0, True, "3", 2.5, 10**20])
+def test_a_queue_count_must_cover_the_prefix(client, app, gated, fake_redis, count):
+    dataset_id, task_ids = _scored_dataset(app)
+    _ack(client, dataset_id, gated)
+    prefix = _first_in_queue(task_ids, 2)
+
+    resp = _start_prefix(client, dataset_id, gated, queue_prefix=prefix, queue_count=count)
+
+    assert resp.status_code == 400
+    assert fake_redis.llen("llm_queue") == 0
 
 
 def test_the_estimate_counts_a_scored_sample_as_before(client, app, gated):

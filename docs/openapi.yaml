@@ -1989,6 +1989,12 @@ paths:
       tags: [llm]
       summary: Agreement of the latest model and prompt with human decisions
       operationId: getLlmAgreement
+      description: >-
+        `checked` counts text instances whose suggestion from the latest model
+        and prompt a person confirmed or corrected. `checkable` counts the
+        pending, not held-back text instances that could still add to it
+        (skipped ones aren't served again, so aren't counted); it is there
+        before any suggestion too.
       responses:
         "200": { description: OK }
         "401": { $ref: "#/components/responses/Unauthorized" }
@@ -2046,6 +2052,28 @@ paths:
               properties:
                 task_ids: { type: array, items: { type: string } }
                 confirm_estimate: { type: boolean }
+                queue_prefix:
+                  type: array
+                  minItems: 1
+                  items: { type: string }
+                  description: >-
+                    The first N pending, not held-back text instances in queue
+                    order, as the estimate took them (before it dropped the ones
+                    the AI already answered). Start refuses with 409
+                    `queue_changed` unless the queue still starts with exactly
+                    these; `task_ids` must then all be among them, and left out
+                    means the whole prefix.
+                queue_count:
+                  type: integer
+                  minimum: 1
+                  description: >-
+                    How many text instances the user chose (N), at least as many
+                    as `queue_prefix` holds: fewer than N may have been pending.
+                    Start refuses with 409 `queue_changed` unless the first
+                    `queue_count` pending text instances are exactly
+                    `queue_prefix`, so one that became pending since is caught.
+                    Left out or null, `queue_prefix`'s length is used; 400 when
+                    smaller than that. Read only with `queue_prefix`.
       description: >-
         Never refused for `over_provider_limit`: that only warns. A job on a
         free model that goes past the provider's daily allowance stops with
@@ -2072,9 +2100,10 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
           description: >-
-            Acknowledgement required, destination changed, or an LLM job of
+            Acknowledgement required, destination changed, an LLM job of
             yours is still queued or running (`code` job_running, with that
-            job's `job_id`).
+            job's `job_id`), or the queue no longer starts with `queue_prefix`
+            (`code` queue_changed; nothing is queued).
         "429": { description: Monthly limit reached }
         "502": { description: The LLM service failed }
   /api/llm/jobs/{job_id}:

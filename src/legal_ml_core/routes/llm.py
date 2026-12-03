@@ -7,6 +7,7 @@ from datetime import datetime
 from urllib.parse import urlsplit
 
 from flask import Blueprint, current_app, jsonify, request
+from sqlalchemy import func, select
 
 from ..annotation_queue import queue_order
 from ..auth import get_jwt, get_jwt_identity, jwt_required
@@ -173,18 +174,25 @@ def _ready_credential(dataset):
     return credential
 
 
-def _pending_tasks(dataset, task_ids=None):
-    query = AnnotationTask.query.filter(
+def _pending_filters(dataset):
+    return (
         AnnotationTask.dataset_id == dataset.id,
         AnnotationTask.status == "pending",
         # An LLM label on a held-out item would grade the model against the LLM.
         AnnotationTask.is_holdout.is_(False),
     )
+
+
+def _pending_tasks(dataset, task_ids=None, limit=None):
+    query = AnnotationTask.query.filter(*_pending_filters(dataset))
     if task_ids is not None:
         if not isinstance(task_ids, list):
             raise ApiError(400, "task_ids must be a list.")
         query = query.filter(AnnotationTask.id.in_(task_ids))
-    return queue_order(query).all()
+    query = queue_order(query)
+    if limit is not None:
+        query = query.limit(limit)
+    return query.all()
 
 
 @llm_bp.route("/status", methods=["GET"])
@@ -678,10 +686,25 @@ def _agreement(dataset):
     )
     min_sample = int_setting("LLM_AGREEMENT_MIN_SAMPLE")
     threshold = float_setting("LLM_AGREEMENT_THRESHOLD")
+    # ``checked`` and ``checkable`` count from the same text instances: this
+    # Dataset's, held-back ones left out (the holdout is drawn from text
+    # instances no LLM touched, so none of them is ever checked).
+    base = (
+        AnnotationTask.dataset_id == dataset.id,
+        AnnotationTask.is_holdout.is_(False),
+    )
+    # How many could still add to ``checked``: the pending ones Try it can ask
+    # the AI about. A skipped one isn't served again, so isn't counted.
+    checkable = (
+        select(func.count(AnnotationTask.id))
+        .where(*base, AnnotationTask.status == "pending")
+        .scalar_subquery()
+    )
     result = {
         "model": latest.model if latest else None,
         "prompt_version": latest.prompt_version if latest else None,
         "checked": 0,
+        "checkable": 0,
         "agreed": 0,
         "rate": None,
         "min_sample": min_sample,
@@ -689,25 +712,36 @@ def _agreement(dataset):
         "unlocked": False,
     }
     if latest is None:
+        result["checkable"] = db.session.query(checkable).scalar()
         return result
 
-    pairs = (
-        db.session.query(LLMSuggestion.label, AnnotationTask.annotation_label)
-        .join(AnnotationTask)
-        .filter(
-            AnnotationTask.dataset_id == dataset.id,
-            AnnotationTask.status == "annotated",
-            AnnotationTask.label_source.in_(CONFIRMED_SOURCES),
-            LLMSuggestion.model == latest.model,
-            LLMSuggestion.prompt_version == latest.prompt_version,
+    def confirmed(*extra):
+        return (
+            select(func.count(LLMSuggestion.id))
+            .join(AnnotationTask, LLMSuggestion.task_id == AnnotationTask.id)
+            .where(
+                *base,
+                AnnotationTask.status == "annotated",
+                AnnotationTask.label_source.in_(CONFIRMED_SOURCES),
+                LLMSuggestion.model == latest.model,
+                LLMSuggestion.prompt_version == latest.prompt_version,
+                *extra,
+            )
+            .scalar_subquery()
         )
-        .all()
-    )
-    result["checked"] = len(pairs)
-    result["agreed"] = sum(1 for suggested, confirmed in pairs if suggested == confirmed)
-    if pairs:
-        result["rate"] = round(result["agreed"] / len(pairs), 4)
-        result["unlocked"] = len(pairs) >= min_sample and result["rate"] >= threshold
+
+    # One statement, so one snapshot: a confirmation committing between two
+    # reads would count the same text instance as both checked and checkable.
+    result["checkable"], checked, agreed = db.session.query(
+        checkable,
+        confirmed(),
+        confirmed(LLMSuggestion.label == AnnotationTask.annotation_label),
+    ).one()
+    result["checked"] = checked
+    result["agreed"] = agreed
+    if checked:
+        result["rate"] = round(agreed / checked, 4)
+        result["unlocked"] = checked >= min_sample and result["rate"] >= threshold
     return result
 
 
@@ -842,6 +876,94 @@ def estimate_annotation(dataset_id):
     return jsonify(_estimate(dataset, credential, _body().get("task_ids"))[1]), 200
 
 
+QUEUE_CHANGED_MESSAGE = (
+    "The text instances still to label changed since the cost was worked out. Work it out again."
+)
+
+
+def _lock_pending_tasks(dataset):
+    """FOR NO KEY UPDATE (Postgres; SQLite ignores it) on this Dataset's pending, not
+    held-back text instances, held until the request's transaction ends.
+
+    A rescore (``process_scoring_task``, the loop's shuffle and first-batch
+    scores, ``reset_loops``) writes these rows' scores and commits, so it waits
+    for Start's enqueue, and Start waits for a rescore already writing. Locked
+    in id order, the order the ORM flushes updates in, so the two never
+    deadlock. Nothing is read from this statement: after waiting, Postgres
+    doesn't sort the rows again, so the queue order is read by a fresh
+    statement afterwards, which sees a rescore that committed meanwhile.
+    """
+    (
+        AnnotationTask.query.with_entities(AnnotationTask.id)
+        .filter(*_pending_filters(dataset))
+        .order_by(AnnotationTask.id)
+        # FOR NO KEY UPDATE: still conflicts with the score and status UPDATEs
+        # of a rescore or a label, but lets a suggestion's foreign-key INSERT
+        # (the worker, Try it) go on.
+        .with_for_update(key_share=True)
+        .all()
+    )
+
+
+# The most a queue_count may name: a database LIMIT takes a 32-bit integer.
+MAX_QUEUE_COUNT = 2**31 - 1
+
+
+def _queue_scope(data):
+    """The ids Start labels, and the queue prefix to check them against (BAIGLE #258).
+
+    ``queue_prefix`` is the first pending, not held-back text instances in
+    queue order as the estimate took them, and ``queue_count`` (optional, at
+    least as long as the prefix) the N the user chose: fewer than N may have
+    been pending. Returns ``(task_ids, prefix, count)``; without
+    ``queue_prefix`` the request's ``task_ids`` are used as before and there is
+    nothing to check. Only the request is read here: ``_check_queue_prefix``
+    reads the queue, just before the enqueue.
+    """
+    prefix = data.get("queue_prefix")
+    if prefix is None:
+        return data.get("task_ids"), None, None
+    if not isinstance(prefix, list) or not prefix:
+        raise ApiError(400, "queue_prefix must be a non-empty list of task ids.")
+    prefix = [str(task_id) for task_id in prefix]
+    count = data.get("queue_count")
+    if count is None:
+        count = len(prefix)
+    if (
+        isinstance(count, bool)
+        or not isinstance(count, int)
+        or not max(1, len(prefix)) <= count <= MAX_QUEUE_COUNT
+    ):
+        raise ApiError(
+            400, "queue_count must be a whole number no smaller than queue_prefix's length."
+        )
+    task_ids = data.get("task_ids")
+    if task_ids is None:
+        return prefix, prefix, count
+    if not isinstance(task_ids, list):
+        raise ApiError(400, "task_ids must be a list.")
+    in_prefix = set(prefix)
+    if any(str(task_id) not in in_prefix for task_id in task_ids):
+        raise ApiError(400, "task_ids must all be in queue_prefix.")
+    return task_ids, prefix, count
+
+
+def _check_queue_prefix(dataset, prefix, count):
+    """Refuses with 409 ``queue_changed`` unless the first ``count`` text
+    instances the queue serves are still exactly ``prefix``: a rescore since the
+    estimate can put others first, or more may be pending.
+
+    Called last before the enqueue, after the estimate and its usage meter (an
+    HTTP call under some hosts), so the rows are locked only for the Redis
+    calls that follow. They stay locked until the caller's transaction ends,
+    after the enqueue: nothing between here and ``lpush`` commits.
+    """
+    _lock_pending_tasks(dataset)
+    current = [str(task.id) for task in _pending_tasks(dataset, limit=count)]
+    if current != prefix:
+        raise ApiError(409, QUEUE_CHANGED_MESSAGE, code="queue_changed")
+
+
 @llm_bp.route("/datasets/<dataset_id>/annotate", methods=["POST"])
 @jwt_required()
 def start_annotation(dataset_id):
@@ -852,11 +974,14 @@ def start_annotation(dataset_id):
         raise ApiError(400, "Review the estimate, then send confirm_estimate: true.")
 
     credential = _ready_credential(dataset)
+    task_ids, prefix, count = _queue_scope(data)
     # The user saw the provider's allowance in the estimate; Start doesn't ask again.
-    tasks, estimate = _estimate(
-        dataset, credential, data.get("task_ids"), provider_allowance=False
-    )
+    tasks, estimate = _estimate(dataset, credential, task_ids, provider_allowance=False)
     if not tasks:
+        # The estimate's text instances were labelled meanwhile: the queue moved
+        # on, so a new estimate may still find some.
+        if prefix is not None:
+            _check_queue_prefix(dataset, prefix, count)
         raise ApiError(400, "There are no pending text instances to annotate.")
     if not estimate["within_budget"]:
         raise ApiError(
@@ -866,6 +991,11 @@ def start_annotation(dataset_id):
             byok_available=True,
             estimate=estimate,
         )
+
+    if prefix is not None:
+        # The text instances the estimate read are still the next ones, or a
+        # refusal: checked last, with the rows locked until the enqueue.
+        _check_queue_prefix(dataset, prefix, count)
 
     job_id = str(uuid.uuid4())
     owner_id = _owner()
