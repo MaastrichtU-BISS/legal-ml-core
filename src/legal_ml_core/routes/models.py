@@ -843,7 +843,11 @@ def effective_parameters(model_type, parameters):
     few settings and the form's full copy of the same choices count as equal."""
     category = model_category_for(model_type)
     fields = AVAILABLE_MODELS[category][model_type]["parameters"] if category else {}
-    return {name: field["default"] for name, field in fields.items()} | dict(parameters or {})
+    chosen = {name: field["default"] for name, field in fields.items()} | dict(parameters or {})
+    # No text instance cap, saved as null or left out, is one setting (BAIGLE #250).
+    if chosen.get("max_text_instances", 0) is None:
+        del chosen["max_text_instances"]
+    return chosen
 
 
 def _label_count(dataset):

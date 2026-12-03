@@ -304,3 +304,25 @@ def test_a_bare_memory_error_is_recorded_by_name(app, fake_redis, tmp_path):
             trainer_factory=OutOfMemoryTrainer,
         )
         assert db.session.get(TrainingJob, job.id).error_message == "MemoryError"
+
+
+def test_a_cap_below_two_per_label_keeps_one_of_every_label(app, fake_redis, tmp_path):
+    """Eight labels of five text instances and a cap of 10: every label stays."""
+    path = tmp_path / "many.csv"
+    labels = [f"label{n % 8}" for n in range(40)]
+    pd.DataFrame({"text": [f"document number {n} about case {n}" for n in range(40)], "label": labels}).to_csv(
+        path, index=False
+    )
+    dataset_id = _dataset(app, path, 40, "classification")
+
+    _, seen = _run(app, fake_redis, dataset_id, "naive_bayes", "classification", {"max_text_instances": 10})
+
+    numbers = _numbers(seen["texts"])
+    assert len(numbers) == 10
+    assert {n % 8 for n in numbers} == set(range(8))
+
+
+def test_no_cap_saved_as_null_is_the_same_setting_as_none_saved():
+    from legal_ml_core.routes.models import effective_parameters
+
+    assert effective_parameters("naive_bayes", {"max_text_instances": None}) == effective_parameters("naive_bayes", {})

@@ -253,9 +253,10 @@ def _capped(text_instances, task_info, label_column=None):
     text instances, and kept in Dataset order. No cap, or one at or above the
     count, keeps them all (BAIGLE #250).
 
-    With `label_column`, every label keeps up to two text instances before the
-    rest are picked, so a cap does not drop a rare label (two let the split
-    keep one for training and one for testing)."""
+    With `label_column`, every label keeps one text instance, then a second,
+    before the rest are picked, so a cap does not drop a rare label (two let the
+    split keep one for training and one for testing). A cap below the number of
+    labels keeps that many labels."""
     parameters = task_info.get("parameters") or {}
     cap = parameters.get("max_text_instances")
     if cap is None or len(text_instances) <= cap:
@@ -277,11 +278,14 @@ def _capped_rows(df, cap, seed, label_column):
     # Grouped as the trainer reads labels: 1, 1.0 and "1" are one label.
     labels = df[label_column].map(label_text)
     shuffled = labels[labels.notna()].sample(frac=1, random_state=seed)
-    kept = df.loc[shuffled.groupby(shuffled, sort=False).head(2).index]
-    if len(kept) >= cap:
-        return kept.sample(n=cap, random_state=seed).sort_index()
-    rest = df.drop(index=kept.index).sample(n=cap - len(kept), random_state=seed)
-    return pd.concat([kept, rest]).sort_index()
+    # One of every label before a second of any, so a cap smaller than two per
+    # label still keeps as many labels as it can.
+    first = shuffled.groupby(shuffled, sort=False).head(1)
+    rest_of_labels = shuffled.drop(index=first.index)
+    second = rest_of_labels.groupby(rest_of_labels, sort=False).head(1)
+    kept = first.index.append(second.index)[:cap]
+    rest = df.drop(index=kept).sample(n=cap - len(kept), random_state=seed)
+    return pd.concat([df.loc[kept], rest]).sort_index()
 
 
 def process_training_task(
